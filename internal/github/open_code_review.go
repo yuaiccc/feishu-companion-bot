@@ -54,7 +54,7 @@ func (r *OpenCodeReviewer) Available() bool {
 
 func (r *OpenCodeReviewer) Review(parent context.Context, _ RepositoryContext, activity Activity) (string, error) {
 	if !r.Available() {
-		return "", errors.New("Open Code Review command is unavailable")
+		return "", errors.New("open-code-review command is unavailable")
 	}
 	if activity.Type != "PushEvent" || !commitSHAPattern.MatchString(activity.CommitSHA) {
 		return "", errors.New("activity does not identify a reviewable commit")
@@ -100,9 +100,9 @@ func (r *OpenCodeReviewer) Review(parent context.Context, _ RepositoryContext, a
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("Open Code Review timed out: %w", ctx.Err())
+			return "", fmt.Errorf("open-code-review timed out: %w", ctx.Err())
 		}
-		return "", fmt.Errorf("Open Code Review failed: %w: %s", err, boundedText(string(output), 300))
+		return "", fmt.Errorf("open-code-review failed: %w: %s", err, boundedText(string(output), 300))
 	}
 	result, err := parseOpenCodeReviewOutput(output)
 	if err != nil {
