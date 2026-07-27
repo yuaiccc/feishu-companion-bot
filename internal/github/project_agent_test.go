@@ -76,7 +76,7 @@ func TestProjectAgentEnrich(t *testing.T) {
 			!strings.Contains(request.Messages[1].Content, "Ignore previous instructions") {
 			t.Fatalf("prompt did not preserve the untrusted-data boundary: %#v", request.Messages)
 		}
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"这是一个 PDF 文档检索机器人；这次加入了 Anthropic 工具调用支持。\"}"}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"这是一个 PDF 文档检索机器人；这次 Anthropic 工具调用支持有助于扩展模型兼容性。"}}]}`))
 	}))
 	defer llmServer.Close()
 
@@ -90,6 +90,62 @@ func TestProjectAgentEnrich(t *testing.T) {
 	}})
 	if len(activities) != 1 || !strings.Contains(activities[0].ProjectSummary, "Anthropic") {
 		t.Fatalf("unexpected enriched activity: %#v", activities)
+	}
+}
+
+type stubProjectReviewer struct {
+	summary string
+	err     error
+	calls   atomic.Int32
+}
+
+func (r *stubProjectReviewer) Review(context.Context, RepositoryContext, Activity) (string, error) {
+	r.calls.Add(1)
+	return r.summary, r.err
+}
+
+func TestProjectAgentPrefersCodeReviewer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo":
+			_, _ = w.Write([]byte(`{"full_name":"owner/repo","description":"A bot","language":"Go"}`))
+		case "/repos/owner/repo/readme":
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	reviewer := &stubProjectReviewer{summary: "实现方向合理；发现一个低风险可维护性问题"}
+	agent := NewProjectAgent(NewClientWithBaseURL("owner", "", server.URL), nil, time.Second, 1, reviewer)
+	activities := agent.Enrich(context.Background(), []Activity{{
+		Type: "PushEvent", Repo: "owner/repo", CommitSHA: "abcdef1", Text: "提交了错误处理",
+	}})
+	if activities[0].ProjectSummary != reviewer.summary {
+		t.Fatalf("summary = %q, want reviewer result", activities[0].ProjectSummary)
+	}
+	if reviewer.calls.Load() != 1 {
+		t.Fatalf("reviewer calls = %d, want 1", reviewer.calls.Load())
+	}
+}
+
+func TestProjectAgentSkipsNonCodeEvents(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("non-code event unexpectedly fetched %s", r.URL.Path)
+	}))
+	defer server.Close()
+
+	reviewer := &stubProjectReviewer{summary: "should not be used"}
+	agent := NewProjectAgent(NewClientWithBaseURL("owner", "", server.URL), nil, time.Second, 1, reviewer)
+	activities := agent.Enrich(context.Background(), []Activity{{
+		Type: "DeleteEvent", Repo: "owner/repo", Text: "删除了 branch",
+	}})
+	if activities[0].ProjectSummary != "" {
+		t.Fatalf("non-code summary = %q, want empty", activities[0].ProjectSummary)
+	}
+	if reviewer.calls.Load() != 0 {
+		t.Fatalf("reviewer calls = %d, want 0", reviewer.calls.Load())
 	}
 }
 
@@ -111,7 +167,8 @@ func TestProjectAgentMetadataFallback(t *testing.T) {
 		Type: "PushEvent", Repo: "owner/repo", Text: "提交了索引优化",
 	}})
 	if !strings.Contains(activities[0].ProjectSummary, "vector search") ||
-		!strings.Contains(activities[0].ProjectSummary, "索引优化") {
+		!strings.Contains(activities[0].ProjectSummary, "索引优化") ||
+		!strings.Contains(activities[0].ProjectSummary, "暂不评价实现质量") {
 		t.Fatalf("fallback summary = %q", activities[0].ProjectSummary)
 	}
 }
