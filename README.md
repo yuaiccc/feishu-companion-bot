@@ -16,6 +16,7 @@
 - 隐私边界：按 profile 和可见性过滤记忆，发给模型前执行敏感信息脱敏
 - 图片能力：macOS Apple Vision 本地 OCR、飞书 OCR 兜底、本地视觉模型和内容寻址媒体库
 - 外部能力：可选 DeerFlow/OpenClaw 搜索、逐条 GitHub 项目解读 Agent、飞书文档评论
+- macOS 灵动岛：在刘海区域显示接收、理解、记忆检索、工具调用、生成和完成/失败状态
 - 可观测性：健康检查、分阶段延迟日志、记忆审计与关系图谱面板
 
 ## 工作流程
@@ -32,6 +33,14 @@
 ```
 
 本地进程在线时，飞书事件通过长连接即时到达。GitHub Actions 仅用于机器离线时的轮询兜底，不能代替实时消息长连接。
+
+在 macOS 本地运行机器人时，灵动岛默认启用。它是一个不抢焦点、不显示 Dock 图标的原生 SwiftUI 浮层：有硬件刘海时贴合刘海显示，没有刘海时显示为屏幕顶部胶囊。界面只接收发送者别名、会话类型和处理阶段，不接收消息正文、飞书 OpenID 或密钥；完成和失败状态会自动收起。首次启动会用 Xcode Command Line Tools 编译内置 helper 并缓存到用户缓存目录。临时关闭可设置：
+
+```env
+FEISHU_AGENT_ISLAND=false
+```
+
+Linux 和 GitHub Actions 构建自动使用无界面实现，不影响机器人回复。当前版本按要求不播放提示音。
 
 ## 环境要求
 
@@ -268,6 +277,7 @@ cmd/doctor/       本地依赖、数据库和飞书真实健康检查
 cmd/smoke/        飞书真实链路测试
 cmd/query_graph/  命令行快速查询 GraphRAG 关系与实体列表
 internal/feishu/  飞书 OpenAPI、长连接与 CardKit
+internal/island/  macOS 灵动岛事件桥接与原生 SwiftUI helper
 internal/memory/  分层记忆、OceanBase 与混合检索
 internal/documents/ 本地 MinerU 文档解析与持久化向量索引
 internal/ocr/     Apple Vision OCR 调用层
