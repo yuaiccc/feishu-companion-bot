@@ -22,6 +22,8 @@ type Config struct {
 	FeishuReadMsg      bool
 
 	// LLM provider (legacy field names retained for compatibility)
+	LLMProvider     string
+	LLMProtocol     string
 	DeepSeekAPIKey  string
 	DeepSeekBaseURL string
 	DeepSeekModel   string
@@ -48,10 +50,13 @@ type Config struct {
 	SenseNovaTimeout       time.Duration
 
 	// GitHub
-	GitHubUsername     string
-	GitHubToken        string
-	GitHubPrivateRepos []string
-	PollInterval       time.Duration
+	GitHubUsername                string
+	GitHubToken                   string
+	GitHubPrivateRepos            []string
+	PollInterval                  time.Duration
+	GitHubProjectAgentEnabled     bool
+	GitHubProjectAgentTimeout     time.Duration
+	GitHubProjectAgentConcurrency int
 
 	// Memory
 	MemoryEnabled             bool
@@ -90,6 +95,18 @@ type Config struct {
 	ProactiveTopicEnabled        bool
 	ProactiveTopicCheckInterval  time.Duration
 	ProactiveTopicCooldown       time.Duration
+	ProactiveTopicQuietPeriod    time.Duration
+
+	// Local document RAG (MinerU)
+	DocumentRAGEnabled   bool
+	MinerUCommand        string
+	MinerUBackend        string
+	MinerUModelSource    string
+	DocumentStorageDir   string
+	DocumentMaxBytes     int64
+	DocumentParseTimeout time.Duration
+	DocumentChunkChars   int
+	DocumentChunkOverlap int
 
 	// External search
 	ExternalSearchEnabled    bool
@@ -118,6 +135,12 @@ type Config struct {
 
 func Load() *Config {
 	loadDotEnv(".env")
+	llmProvider := strings.ToLower(getEnv("LLM_PROVIDER", "auto"))
+	llmProtocol, llmBaseURL, llmModel := llmProviderDefaults(llmProvider)
+	llmProtocol = getEnv("LLM_PROTOCOL", llmProtocol)
+	llmBaseURL = getEnv("LLM_BASE_URL", getEnv("DEEPSEEK_BASE_URL", llmBaseURL))
+	llmModel = getEnv("LLM_MODEL", getEnv("DEEPSEEK_MODEL", getEnv("ANTHROPIC_MODEL", llmModel)))
+	llmAPIKey := getEnv("LLM_API_KEY", llmProviderAPIKey(llmProvider, llmProtocol))
 	c := &Config{
 		FeishuAppID:        getEnv("FEISHU_APP_ID", ""),
 		FeishuAppSecret:    getEnv("FEISHU_APP_SECRET", ""),
@@ -127,9 +150,11 @@ func Load() *Config {
 		FeishuTargetOpenID: getEnv("FEISHU_TARGET_OPEN_ID", ""),
 		FeishuReadMsg:      getEnvBool("FEISHU_READ_MESSAGES", true),
 
-		DeepSeekAPIKey:  getEnv("LLM_API_KEY", getEnv("ARK_AGENT_PLAN_API_KEY", getEnv("DEEPSEEK_API_KEY", ""))),
-		DeepSeekBaseURL: getEnv("LLM_BASE_URL", getEnv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")),
-		DeepSeekModel:   getEnv("LLM_MODEL", getEnv("DEEPSEEK_MODEL", "deepseek-chat")),
+		LLMProvider:     llmProvider,
+		LLMProtocol:     llmProtocol,
+		DeepSeekAPIKey:  llmAPIKey,
+		DeepSeekBaseURL: llmBaseURL,
+		DeepSeekModel:   llmModel,
 
 		OllamaBaseURL:          getEnv("OLLAMA_BASE_URL", getEnv("MEMORY_OLLAMA_BASE_URL", "http://localhost:11434")),
 		OllamaModel:            getEnv("OLLAMA_MODEL", getEnv("MEMORY_OLLAMA_EMBED_MODEL", "qwen3-embedding:0.6b")),
@@ -147,9 +172,12 @@ func Load() *Config {
 		SenseNovaVisionModel:   getEnv("SENSENOVA_VISION_MODEL", "sensenova-6.7-flash-lite"),
 		SenseNovaTimeout:       getEnvDuration("SENSENOVA_TIMEOUT_SECONDS", 90*time.Second),
 
-		GitHubUsername: getEnv("GH_USERNAME", getEnv("GITHUB_USERNAME", "")),
-		GitHubToken:    getEnv("GH_TOKEN", getEnv("GITHUB_TOKEN", "")),
-		PollInterval:   getEnvDuration("POLL_INTERVAL_SECONDS", 10*time.Minute),
+		GitHubUsername:                getEnv("GH_USERNAME", getEnv("GITHUB_USERNAME", "")),
+		GitHubToken:                   getEnv("GH_TOKEN", getEnv("GITHUB_TOKEN", "")),
+		PollInterval:                  getEnvDuration("POLL_INTERVAL_SECONDS", time.Minute),
+		GitHubProjectAgentEnabled:     getEnvBool("GITHUB_PROJECT_AGENT_ENABLED", true),
+		GitHubProjectAgentTimeout:     getEnvDurationUnit("GITHUB_PROJECT_AGENT_TIMEOUT_SECONDS", 12*time.Second, time.Second),
+		GitHubProjectAgentConcurrency: getEnvInt("GITHUB_PROJECT_AGENT_CONCURRENCY", 3),
 
 		MemoryEnabled:             getEnvBool("MEMORY_ENABLED", true),
 		MemoryConfirmationEnabled: getEnvBool("MEMORY_CONFIRMATION_ENABLED", true),
@@ -180,9 +208,22 @@ func Load() *Config {
 		DryRun:                       getEnvBool("DRY_RUN", true),
 		StreamingReplyEnabled:        getEnvBool("STREAMING_REPLY_ENABLED", true),
 		StreamingReplyUpdateInterval: getEnvDuration("STREAMING_REPLY_UPDATE_INTERVAL_SECONDS", 350*time.Millisecond),
-		ProactiveTopicEnabled:        getEnvBool("PROACTIVE_TOPIC_ENABLED", true),
-		ProactiveTopicCheckInterval:  getEnvDuration("PROACTIVE_TOPIC_CHECK_INTERVAL_SECONDS", 5*time.Minute),
-		ProactiveTopicCooldown:       getEnvDuration("PROACTIVE_TOPIC_COOLDOWN_HOURS", 24*time.Hour),
+		// Proactive messages are opt-in: a companion bot should not start a
+		// periodic conversation unless its owner explicitly enables it.
+		ProactiveTopicEnabled:       getEnvBool("PROACTIVE_TOPIC_ENABLED", false),
+		ProactiveTopicCheckInterval: getEnvDuration("PROACTIVE_TOPIC_CHECK_INTERVAL_SECONDS", 5*time.Minute),
+		ProactiveTopicCooldown:      getEnvDurationUnit("PROACTIVE_TOPIC_COOLDOWN_HOURS", 24*time.Hour, time.Hour),
+		ProactiveTopicQuietPeriod:   getEnvDurationUnit("PROACTIVE_TOPIC_QUIET_PERIOD_MINUTES", 30*time.Minute, time.Minute),
+
+		DocumentRAGEnabled:   getEnvBool("DOCUMENT_RAG_ENABLED", true),
+		MinerUCommand:        getEnv("MINERU_COMMAND", filepath.Join(".venv-mineru", "bin", "mineru")),
+		MinerUBackend:        getEnv("MINERU_BACKEND", "pipeline"),
+		MinerUModelSource:    getEnv("MINERU_MODEL_SOURCE", "modelscope"),
+		DocumentStorageDir:   getEnv("DOCUMENT_STORAGE_DIR", filepath.Join("memory_data", getEnv("PROFILE_ID", "default"), "documents")),
+		DocumentMaxBytes:     int64(getEnvInt("DOCUMENT_MAX_MB", 25)) * 1024 * 1024,
+		DocumentParseTimeout: getEnvDurationUnit("DOCUMENT_PARSE_TIMEOUT_MINUTES", 15*time.Minute, time.Minute),
+		DocumentChunkChars:   getEnvInt("DOCUMENT_CHUNK_CHARS", 1200),
+		DocumentChunkOverlap: getEnvInt("DOCUMENT_CHUNK_OVERLAP", 150),
 
 		ExternalSearchEnabled:    getEnvBool("EXTERNAL_SEARCH_ENABLED", false),
 		ExternalSearchBackend:    getEnv("EXTERNAL_SEARCH_BACKEND", "deerflow"),
@@ -210,6 +251,43 @@ func Load() *Config {
 	}
 
 	return c
+}
+
+func llmProviderDefaults(provider string) (protocol, baseURL, model string) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "anthropic", "claude":
+		return "anthropic", "https://api.anthropic.com", "claude-sonnet-4-6"
+	case "openai":
+		return "openai", "https://api.openai.com", "gpt-5-mini"
+	case "volcengine", "volcengine-agent-plan", "ark-agent-plan":
+		return "openai", "https://ark.cn-beijing.volces.com/api/plan/v3", "glm-5.2"
+	case "deepseek":
+		return "openai", "https://api.deepseek.com", "deepseek-chat"
+	default:
+		return "auto", "https://api.deepseek.com", "deepseek-chat"
+	}
+}
+
+func llmProviderAPIKey(provider, protocol string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "anthropic", "claude":
+		return getEnv("ANTHROPIC_API_KEY", getEnv("ANTHROPIC_AUTH_TOKEN", ""))
+	case "openai":
+		return getEnv("OPENAI_API_KEY", "")
+	case "deepseek":
+		return getEnv("DEEPSEEK_API_KEY", "")
+	case "volcengine", "volcengine-agent-plan", "ark-agent-plan":
+		return getEnv("ARK_AGENT_PLAN_API_KEY", "")
+	}
+	if strings.EqualFold(protocol, "anthropic") {
+		return getEnv("ANTHROPIC_API_KEY", getEnv("ANTHROPIC_AUTH_TOKEN", ""))
+	}
+	return getEnv(
+		"ARK_AGENT_PLAN_API_KEY",
+		getEnv("DEEPSEEK_API_KEY",
+			getEnv("OPENAI_API_KEY",
+				getEnv("ANTHROPIC_API_KEY", getEnv("ANTHROPIC_AUTH_TOKEN", "")))),
+	)
 }
 
 func loadDotEnv(path string) {
@@ -270,6 +348,18 @@ func getEnvDuration(key string, defaultVal time.Duration) time.Duration {
 	if v := os.Getenv(key); v != "" {
 		if i, err := strconv.Atoi(v); err == nil {
 			return time.Duration(i) * time.Second
+		}
+	}
+	return defaultVal
+}
+
+func getEnvDurationUnit(key string, defaultVal, unit time.Duration) time.Duration {
+	if value := os.Getenv(key); value != "" {
+		if number, err := strconv.Atoi(value); err == nil {
+			return time.Duration(number) * unit
+		}
+		if duration, err := time.ParseDuration(value); err == nil {
+			return duration
 		}
 	}
 	return defaultVal

@@ -11,9 +11,11 @@
 - 流式反馈：使用飞书 CardKit 流式卡片，失败时自动降级为普通消息
 - 分层记忆：短期对话状态、长期事实记忆、聊天归档和图片归档
 - 混合召回：OceanBase 全文检索与向量检索通过加权 RRF 融合
+- 文档问答：owner 发送 PDF 后由本地 MinerU 解析、按标题语义切片、Ollama 建索引，回答附切片引用
+- 标准 Function Calling：模型通过工具 schema 选择文档、GitHub、健康检查、搜索等受控工具，服务端校验并执行
 - 隐私边界：按 profile 和可见性过滤记忆，发给模型前执行敏感信息脱敏
 - 图片能力：macOS Apple Vision 本地 OCR、飞书 OCR 兜底、本地视觉模型和内容寻址媒体库
-- 外部能力：可选 DeerFlow/OpenClaw 搜索、GitHub 活动摘要、飞书文档评论
+- 外部能力：可选 DeerFlow/OpenClaw 搜索、逐条 GitHub 项目解读 Agent、飞书文档评论
 - 可观测性：健康检查、分阶段延迟日志、记忆审计与关系图谱面板
 
 ## 工作流程
@@ -22,10 +24,10 @@
 飞书事件
   -> 幂等与时效检查
   -> 成员身份和最近对话状态
-  -> DeepSeek 上下文 Planner
+  -> LLM Function Calling / 上下文 Planner
   -> 按需检索记忆 / 图片 / 外部信息
   -> 上下文裁剪与隐私脱敏
-  -> DeepSeek 生成
+  -> 当前配置的 OpenAI/Anthropic 协议模型生成
   -> 飞书流式回复或文本降级
 ```
 
@@ -35,7 +37,7 @@
 
 - Go 1.26.2（以 go.mod 为准）
 - 一个已发布的飞书企业自建应用
-- DeepSeek 或兼容 OpenAI Chat Completions 的模型服务
+- Anthropic Messages API、OpenAI Chat Completions，或兼容上述协议的模型服务
 - 可选：OceanBase SeekDB/MySQL 兼容数据库
 - 可选：Ollama 与 qwen3-embedding:0.6b
 
@@ -62,6 +64,8 @@ FEISHU_BOT_OPEN_ID=ou_xxx
 FEISHU_CHAT_ID=oc_xxx
 FEISHU_OWNER_OPEN_ID=ou_xxx
 
+LLM_PROVIDER=volcengine-agent-plan
+LLM_PROTOCOL=auto
 LLM_API_KEY=ark_xxx
 LLM_BASE_URL=https://ark.cn-beijing.volces.com/api/plan/v3
 LLM_MODEL=glm-5.2
@@ -70,7 +74,23 @@ PROFILE_ID=default
 DRY_RUN=true
 ```
 
+`LLM_PROVIDER` 支持 `anthropic`、`openai`、`deepseek` 和
+`volcengine-agent-plan` 预设，会自动补全协议、Base URL 与默认模型。
+显式设置的 `LLM_PROTOCOL`、`LLM_BASE_URL`、`LLM_MODEL` 始终优先。
+Base URL 可以是服务前缀，也可以是完整的 `/v1/messages` 或
+`/chat/completions` 地址。
+
+Anthropic 官方接口只需：
+
+```env
+LLM_PROVIDER=anthropic
+LLM_API_KEY=sk-ant-xxx
+LLM_MODEL=claude-sonnet-4-6
+```
+
 飞书权限、事件订阅和 CardKit 配置见 docs/飞书配置.md，本地常驻与 GitHub Actions 说明见 docs/开源部署.md。
+LightRAG、nanobot、CLI-Anything 和 OpenOPC 的接入边界见
+[docs/HKUDS项目接入评估.md](docs/HKUDS项目接入评估.md)。
 
 ## 人物与成员配置
 
@@ -169,7 +189,34 @@ LOVE_NOTE_MAX_DAILY_COMMENTS=2
 </details>
 
 <details>
-<summary><b>🛠️ 4. 验证、诊断与隐私自检</b></summary>
+<summary><b>📄 4. MinerU 本地 PDF 问答</b></summary>
+
+使用独立 Python 3.10–3.13 环境安装本地 pipeline：
+
+```bash
+uv venv .venv-mineru --python python3.12
+uv pip install --python .venv-mineru/bin/python 'mineru[pipeline]' six
+```
+
+默认只允许 profile owner 上传 PDF，最大 25 MB。原文件、MinerU 产物和带 embedding 的切片索引保存在
+`memory_data/<PROFILE_ID>/documents`，不会调用 MinerU 云端服务。首次解析会下载模型，耗时和磁盘占用明显高于后续解析。
+
+```env
+DOCUMENT_RAG_ENABLED=true
+MINERU_COMMAND=.venv-mineru/bin/mineru
+MINERU_BACKEND=pipeline
+MINERU_MODEL_SOURCE=modelscope
+```
+
+本地烟测：
+
+```bash
+go run ./cmd/docsmoke -pdf /absolute/path/to/test.pdf -query "文档的主要结论是什么"
+```
+</details>
+
+<details>
+<summary><b>🛠️ 5. 验证、诊断与隐私自检</b></summary>
 
 ### 编译与单元测试
 ```bash
@@ -215,16 +262,18 @@ bin/              所有编译生成的本地二进制执行程序 (如 bot, mac
 cmd/bot/          机器人主进程与 GitHub Actions 模式
 cmd/memtool/      记忆迁移、清洗、检索与数据库诊断
 cmd/mediactl/     旧媒体扫描、修复与幂等重新入库
+cmd/docsmoke/     MinerU 解析、切片、embedding 与检索烟测
 cmd/rageval/      检索质量、隐私边界与延迟评测
 cmd/doctor/       本地依赖、数据库和飞书真实健康检查
 cmd/smoke/        飞书真实链路测试
 cmd/query_graph/  命令行快速查询 GraphRAG 关系与实体列表
 internal/feishu/  飞书 OpenAPI、长连接与 CardKit
 internal/memory/  分层记忆、OceanBase 与混合检索
+internal/documents/ 本地 MinerU 文档解析与持久化向量索引
 internal/ocr/     Apple Vision OCR 调用层
 internal/media/   私有内容寻址媒体保险库
 internal/lovenote/ 云文档增量评论任务
-internal/llm/     DeepSeek 客户端与回复决策
+internal/llm/     OpenAI 兼容客户端、Function Calling 与回复决策
 internal/profile/ 人物和群成员配置
 profiles/         人物设定与群聊成员 OpenID 配置文件
 scripts/          本地日常任务与增量评论自动化 Python 脚本
