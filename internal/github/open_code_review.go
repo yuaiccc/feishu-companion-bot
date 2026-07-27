@@ -132,13 +132,13 @@ func parseOpenCodeReviewOutput(output []byte) (openCodeReviewResult, error) {
 	start := strings.Index(text, "{")
 	end := strings.LastIndex(text, "}")
 	if start < 0 || end < start {
-		return result, fmt.Errorf("Open Code Review returned no JSON")
+		return result, fmt.Errorf("open-code-review returned no JSON")
 	}
 	if err := json.Unmarshal([]byte(text[start:end+1]), &result); err != nil {
 		return result, fmt.Errorf("decode Open Code Review output: %w", err)
 	}
 	if result.Status != "success" {
-		return result, fmt.Errorf("Open Code Review status is %q", result.Status)
+		return result, fmt.Errorf("open-code-review status is %q", result.Status)
 	}
 	return result, nil
 }
