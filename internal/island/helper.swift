@@ -51,54 +51,84 @@ private struct ActivityIndicator: View {
 private struct IslandView: View {
     @ObservedObject var model: IslandModel
     let hasHardwareNotch: Bool
-    let notchTopInset: CGFloat
+    let notchWidth: CGFloat
 
     var body: some View {
-        VStack(spacing: 0) {
-            if hasHardwareNotch {
-                Color.black.frame(height: max(20, notchTopInset))
+        ZStack(alignment: .top) {
+            if model.state.visible {
+                islandContent
+                    .transition(
+                        .asymmetric(
+                            insertion: .move(edge: .top)
+                                .combined(with: .opacity)
+                                .combined(with: .scale(scale: 0.86, anchor: .top)),
+                            removal: .opacity
+                                .combined(with: .scale(scale: 0.94, anchor: .top))
+                        )
+                    )
             }
-            HStack(spacing: 11) {
+        }
+        .animation(
+            .interpolatingSpring(
+                mass: 0.72,
+                stiffness: 245,
+                damping: 21,
+                initialVelocity: 4.5
+            ),
+            value: model.state.visible
+        )
+    }
+
+    private var islandContent: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 ActivityIndicator(phase: model.state.phase)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.state.title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
+                Text(model.state.title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: hasHardwareNotch ? .trailing : .leading)
+
+            if hasHardwareNotch {
+                Color.clear
+                    .frame(width: notchWidth)
+            }
+
+            HStack(spacing: 6) {
+                if !model.state.detail.isEmpty {
+                    Text(model.state.detail)
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.72))
                         .lineLimit(1)
-                    if !model.state.detail.isEmpty {
-                        Text(model.state.detail)
-                            .font(.system(size: 11, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.68))
-                            .lineLimit(1)
-                    }
                 }
-                Spacer(minLength: 8)
                 Text(statusText)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.52))
             }
-            .padding(.horizontal, 17)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(
             UnevenRoundedRectangle(
-                topLeadingRadius: hasHardwareNotch ? 0 : 18,
-                bottomLeadingRadius: 18,
-                bottomTrailingRadius: 18,
-                topTrailingRadius: hasHardwareNotch ? 0 : 18
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 11,
+                bottomTrailingRadius: 11,
+                topTrailingRadius: 0
             )
-            .fill(Color.black.opacity(0.96))
+            .fill(Color.black.opacity(0.97))
         )
         .overlay(
             UnevenRoundedRectangle(
-                topLeadingRadius: hasHardwareNotch ? 0 : 18,
-                bottomLeadingRadius: 18,
-                bottomTrailingRadius: 18,
-                topTrailingRadius: hasHardwareNotch ? 0 : 18
+                topLeadingRadius: 0,
+                bottomLeadingRadius: 11,
+                bottomTrailingRadius: 11,
+                topTrailingRadius: 0
             )
             .stroke(Color.white.opacity(0.09), lineWidth: 0.6)
         )
-        .shadow(color: Color.black.opacity(0.32), radius: 15, y: 7)
+        .shadow(color: Color.black.opacity(0.22), radius: 5, y: 1)
     }
 
     private var statusText: String {
@@ -124,27 +154,32 @@ private final class IslandController {
     private let model = IslandModel()
     private var panel: IslandPanel?
     private var hideGeneration = 0
+    private let removalAnimationDuration: TimeInterval = 0.42
 
     func apply(_ state: IslandState) {
         hideGeneration += 1
         let generation = hideGeneration
-        model.state = state
 
         guard state.visible else {
-            panel?.orderOut(nil)
+            hide(state, generation: generation)
             return
         }
         show()
+        DispatchQueue.main.async { [weak self] in
+            self?.model.state = state
+        }
         let delay: TimeInterval?
         switch state.phase {
-        case "completed": delay = 3
+        case "completed": delay = state.id == "bot-startup" ? 8 : 3
         case "error": delay = 6
         default: delay = nil
         }
         if let delay {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self, self.hideGeneration == generation else { return }
-                self.panel?.orderOut(nil)
+                var hidden = self.model.state
+                hidden.visible = false
+                self.hide(hidden, generation: generation)
             }
         }
     }
@@ -159,12 +194,15 @@ private final class IslandController {
     private func show() {
         guard let screen = preferredScreen() else { return }
         let metrics = screenMetrics(screen)
+        let height = min(42, max(28, metrics.menuHeight))
         let size = NSSize(
-            width: metrics.hasNotch ? max(390, metrics.notchWidth + 180) : 340,
-            height: metrics.hasNotch ? max(70, metrics.topInset + 46) : 58
+            width: metrics.hasNotch
+                ? min(screen.frame.width - 40, max(430, metrics.notchWidth + 320))
+                : 340,
+            height: height
         )
         let x = screen.frame.midX - size.width / 2
-        let y = screen.frame.maxY - size.height - (metrics.hasNotch ? 0 : 8)
+        let y = screen.frame.maxY - size.height
         let frame = NSRect(origin: NSPoint(x: x, y: y), size: size)
 
         if panel == nil {
@@ -189,9 +227,17 @@ private final class IslandController {
         panel?.contentView = NSHostingView(rootView: IslandView(
             model: model,
             hasHardwareNotch: metrics.hasNotch,
-            notchTopInset: metrics.topInset
+            notchWidth: metrics.notchWidth
         ))
         panel?.orderFrontRegardless()
+    }
+
+    private func hide(_ state: IslandState, generation: Int) {
+        model.state = state
+        DispatchQueue.main.asyncAfter(deadline: .now() + removalAnimationDuration) { [weak self] in
+            guard let self, self.hideGeneration == generation else { return }
+            self.panel?.orderOut(nil)
+        }
     }
 
     private func preferredScreen() -> NSScreen? {
@@ -205,15 +251,23 @@ private final class IslandController {
         return false
     }
 
-    private func screenMetrics(_ screen: NSScreen) -> (hasNotch: Bool, notchWidth: CGFloat, topInset: CGFloat) {
+    private func screenMetrics(_ screen: NSScreen) -> (hasNotch: Bool, notchWidth: CGFloat, menuHeight: CGFloat) {
         let hardwareNotch = hasNotch(screen)
+        let visibleMenuHeight = max(0, screen.frame.maxY - screen.visibleFrame.maxY)
+        let safeTop: CGFloat
+        if #available(macOS 12.0, *) {
+            safeTop = screen.safeAreaInsets.top
+        } else {
+            safeTop = 0
+        }
+        let menuHeight = max(24, max(visibleMenuHeight, safeTop))
         guard #available(macOS 12.0, *), hardwareNotch else {
-            return (false, 0, 0)
+            return (false, 0, menuHeight)
         }
         let leftWidth = screen.auxiliaryTopLeftArea?.width ?? 0
         let rightWidth = screen.auxiliaryTopRightArea?.width ?? 0
         let notchWidth = max(1, screen.frame.width - leftWidth - rightWidth)
-        return (true, notchWidth, max(24, screen.safeAreaInsets.top))
+        return (true, notchWidth, menuHeight)
     }
 }
 
@@ -251,6 +305,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             guard message.type == "update", let state = message.state else { return }
             DispatchQueue.main.async { [controller] in
                 controller.apply(state)
+                if state.id == "bot-startup" {
+                    emit(["type": "displayed", "id": state.id])
+                }
             }
         } catch {
             emit(["type": "error", "message": "invalid update"])

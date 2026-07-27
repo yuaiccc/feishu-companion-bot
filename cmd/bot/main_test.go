@@ -26,6 +26,47 @@ type mockMemoryStore struct {
 	items []memory.Memory
 }
 
+func TestIntentClassifierGateSkipsOrdinaryChat(t *testing.T) {
+	if shouldClassifyIntent("今天有点累，陪我聊会儿", false) {
+		t.Fatal("ordinary chat should not spend an intent-classifier LLM call")
+	}
+	for _, input := range []string{"查一下今天的天气", "看看 GitHub 最近的 commit", "撤回上一条", "这份 PDF 讲了什么"} {
+		if !shouldClassifyIntent(input, false) {
+			t.Fatalf("expected tool-intent classification for %q", input)
+		}
+	}
+}
+
+func TestTrivialSummonUsesFastPlan(t *testing.T) {
+	plan := planReply(
+		context.Background(),
+		llm.NewClient("", "http://127.0.0.1:1", "unused"),
+		feishu.Message{ChatType: "p2p", Content: "只叫了你一声"},
+		IntentNone,
+		conversationState{},
+		&profile.Profile{},
+		"三哥",
+		nil,
+	)
+	if plan.UseMemory || plan.UseGraph || plan.TemporalAlign {
+		t.Fatalf("trivial summon unexpectedly uses memory: %#v", plan)
+	}
+	if plan.ReplyStyle != "short" || plan.MaxTokens > 120 || plan.Reason != "trivial_summon_fast_path" {
+		t.Fatalf("unexpected fast plan: %#v", plan)
+	}
+}
+
+func TestDefaultPlanOnlyUsesMemoryWhenMessageNeedsIt(t *testing.T) {
+	plain := defaultReplyPlan(feishu.Message{Content: "今天有点累"}, IntentNone, conversationState{})
+	if plain.UseMemory {
+		t.Fatalf("ordinary fallback should not retrieve memory: %#v", plain)
+	}
+	recall := defaultReplyPlan(feishu.Message{Content: "你还记得我们上次说的安排吗"}, IntentNone, conversationState{})
+	if !recall.UseMemory || !recall.UseGraph || !recall.TemporalAlign {
+		t.Fatalf("recall fallback should retrieve memory: %#v", recall)
+	}
+}
+
 func (m *mockMemoryStore) All() []memory.Memory {
 	return m.items
 }

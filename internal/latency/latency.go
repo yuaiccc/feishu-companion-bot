@@ -7,22 +7,26 @@ import (
 )
 
 type Trace struct {
-	name   string
-	start  time.Time
-	spans  map[string]time.Time
-	marks  []string
+	name  string
+	start time.Time
+	spans []span
+	marks []string
+}
+
+type span struct {
+	name string
+	at   time.Time
 }
 
 func NewTrace(name string) *Trace {
 	return &Trace{
 		name:  name,
 		start: time.Now(),
-		spans: make(map[string]time.Time),
 	}
 }
 
 func (t *Trace) Span(name string) {
-	t.spans[name] = time.Now()
+	t.spans = append(t.spans, span{name: name, at: time.Now()})
 }
 
 func (t *Trace) Mark(name string) {
@@ -32,8 +36,10 @@ func (t *Trace) Mark(name string) {
 func (t *Trace) Log() {
 	total := time.Since(t.start)
 	parts := []string{fmt.Sprintf("%s: total=%dms", t.name, total.Milliseconds())}
-	for name, ts := range t.spans {
-		parts = append(parts, fmt.Sprintf("%s=%dms", name, ts.Sub(t.start).Milliseconds()))
+	previous := t.start
+	for _, item := range t.spans {
+		parts = append(parts, fmt.Sprintf("%s=%dms", item.name, item.at.Sub(previous).Milliseconds()))
+		previous = item.at
 	}
 	for _, m := range t.marks {
 		parts = append(parts, fmt.Sprintf("%s_at=%dms", m, time.Since(t.start).Milliseconds()))

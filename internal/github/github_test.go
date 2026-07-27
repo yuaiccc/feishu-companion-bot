@@ -41,6 +41,25 @@ func TestParseActivity(t *testing.T) {
 	if activity.Text == "" {
 		t.Errorf("Text should not be empty")
 	}
+	if activity.CommitSHA != "abc" {
+		t.Errorf("CommitSHA = %q, want first commit SHA", activity.CommitSHA)
+	}
+}
+
+func TestParseActivityPrefersPushHead(t *testing.T) {
+	activity := ParseActivity(Event{
+		Type: "PushEvent",
+		Repo: map[string]interface{}{"name": "owner/repo"},
+		Payload: map[string]interface{}{
+			"head": "1234567890abcdef1234567890abcdef12345678",
+			"commits": []interface{}{
+				map[string]interface{}{"sha": "abcdef1", "message": "feat: first commit"},
+			},
+		},
+	})
+	if activity.CommitSHA != "1234567890abcdef1234567890abcdef12345678" {
+		t.Fatalf("CommitSHA = %q, want push head", activity.CommitSHA)
+	}
 }
 
 func TestParsePrivateCommitActivity(t *testing.T) {

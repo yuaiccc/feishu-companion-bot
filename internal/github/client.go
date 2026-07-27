@@ -49,6 +49,7 @@ type Event struct {
 type Activity struct {
 	Type           string
 	Repo           string
+	CommitSHA      string
 	CreatedAt      string
 	Text           string
 	ProjectSummary string `json:",omitempty"`
@@ -153,6 +154,7 @@ func (c *Client) FetchPrivateCommits(ctx context.Context, repo string) ([]Event,
 			Repo: map[string]interface{}{"name": repo},
 			Payload: map[string]interface{}{
 				"ref":  "refs/heads/main",
+				"head": sha,
 				"size": float64(1),
 				"commits": []interface{}{
 					map[string]interface{}{"sha": sha, "message": commitDetail, "url": htmlURL},
@@ -296,6 +298,7 @@ func DedupEvents(events []Event) []Event {
 // ParseActivity converts an event to a human-readable activity text.
 func ParseActivity(e Event) Activity {
 	repo, _ := e.Repo["name"].(string)
+	commitSHA := ""
 
 	createdAt := e.CreatedAt
 	if createdAt != "" {
@@ -307,10 +310,14 @@ func ParseActivity(e Event) Activity {
 	text := ""
 	switch e.Type {
 	case "PushEvent":
+		commitSHA, _ = e.Payload["head"].(string)
 		commits, _ := e.Payload["commits"].([]interface{})
 		size, _ := e.Payload["size"].(float64)
 		if len(commits) > 0 {
 			if c, ok := commits[0].(map[string]interface{}); ok {
+				if commitSHA == "" {
+					commitSHA, _ = c["sha"].(string)
+				}
 				msg, _ := c["message"].(string)
 				msg = firstLine(msg)
 				text = fmt.Sprintf("向 %s 推送了 %d 个提交：%s", repo, int(size), msg)
@@ -358,6 +365,7 @@ func ParseActivity(e Event) Activity {
 	return Activity{
 		Type:      e.Type,
 		Repo:      repo,
+		CommitSHA: commitSHA,
 		CreatedAt: createdAt,
 		Text:      text,
 	}

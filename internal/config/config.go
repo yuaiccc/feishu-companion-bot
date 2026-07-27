@@ -57,6 +57,11 @@ type Config struct {
 	GitHubProjectAgentEnabled     bool
 	GitHubProjectAgentTimeout     time.Duration
 	GitHubProjectAgentConcurrency int
+	GitHubOpenCodeReviewEnabled   bool
+	GitHubOpenCodeReviewCommand   string
+	GitHubOpenCodeReviewTimeout   time.Duration
+	GitHubOpenCodeReviewMaxFiles  int
+	GitHubLocalRepoRoots          []string
 
 	// Memory
 	MemoryEnabled             bool
@@ -178,6 +183,11 @@ func Load() *Config {
 		GitHubProjectAgentEnabled:     getEnvBool("GITHUB_PROJECT_AGENT_ENABLED", true),
 		GitHubProjectAgentTimeout:     getEnvDurationUnit("GITHUB_PROJECT_AGENT_TIMEOUT_SECONDS", 12*time.Second, time.Second),
 		GitHubProjectAgentConcurrency: getEnvInt("GITHUB_PROJECT_AGENT_CONCURRENCY", 3),
+		GitHubOpenCodeReviewEnabled:   getEnvBool("GITHUB_OPEN_CODE_REVIEW_ENABLED", true),
+		GitHubOpenCodeReviewCommand:   getEnv("GITHUB_OPEN_CODE_REVIEW_COMMAND", ""),
+		GitHubOpenCodeReviewTimeout:   getEnvDurationUnit("GITHUB_OPEN_CODE_REVIEW_TIMEOUT_SECONDS", 2*time.Minute, time.Second),
+		GitHubOpenCodeReviewMaxFiles:  getEnvInt("GITHUB_OPEN_CODE_REVIEW_MAX_FILES", 12),
+		GitHubLocalRepoRoots:          splitEnv(getEnv("GITHUB_LOCAL_REPO_ROOTS", ""), ","),
 
 		MemoryEnabled:             getEnvBool("MEMORY_ENABLED", true),
 		MemoryConfirmationEnabled: getEnvBool("MEMORY_CONFIRMATION_ENABLED", true),
