@@ -14,6 +14,7 @@ import (
 
 	"feishu-companion-bot/internal/config"
 	ctxmgr "feishu-companion-bot/internal/context"
+	"feishu-companion-bot/internal/feishu"
 	"feishu-companion-bot/internal/llm"
 	"feishu-companion-bot/internal/memory"
 	"feishu-companion-bot/internal/profile"
@@ -31,6 +32,43 @@ func (m *mockMemoryStore) All() []memory.Memory {
 func (m *mockMemoryStore) Add(mem memory.Memory) error {
 	m.items = append(m.items, mem)
 	return nil
+}
+
+func TestBotIslandMetadataExcludesMessageContent(t *testing.T) {
+	msg := feishu.Message{
+		MessageID: "om_test",
+		ChatID:    "oc_test",
+		ChatType:  "group",
+		Content:   "不应该出现在灵动岛里的私密消息",
+	}
+
+	if got := botIslandTaskID(msg); got != "om_test" {
+		t.Fatalf("botIslandTaskID() = %q, want message id", got)
+	}
+	title := botIslandTitle(msg, "小许")
+	if title != "小许 · 飞书群聊" {
+		t.Fatalf("botIslandTitle() = %q", title)
+	}
+	if strings.Contains(title, msg.Content) {
+		t.Fatal("island title leaked message content")
+	}
+}
+
+func TestBotIslandToolDetail(t *testing.T) {
+	tests := map[Intent]string{
+		IntentGitHub:      "正在查询 GitHub 动态",
+		IntentHealth:      "正在执行健康检查",
+		IntentMemoryAudit: "正在审计记忆",
+		IntentSearch:      "正在联网搜索",
+		IntentStatus:      "正在读取电脑状态",
+		IntentMedia:       "正在检索图片记忆",
+		IntentRecall:      "正在撤回消息",
+	}
+	for intent, want := range tests {
+		if got := botIslandToolDetail(intent); got != want {
+			t.Errorf("botIslandToolDetail(%q) = %q, want %q", intent, got, want)
+		}
+	}
 }
 
 func (m *mockMemoryStore) Delete(id string) error {

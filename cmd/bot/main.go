@@ -27,6 +27,7 @@ import (
 	"feishu-companion-bot/internal/feishu"
 	"feishu-companion-bot/internal/github"
 	"feishu-companion-bot/internal/health"
+	"feishu-companion-bot/internal/island"
 	"feishu-companion-bot/internal/latency"
 	"feishu-companion-bot/internal/llm"
 	"feishu-companion-bot/internal/localapps"
@@ -44,6 +45,7 @@ import (
 var webAssets embed.FS
 
 var globalMemStore memory.MemoryStore
+var botIsland = island.Noop()
 
 // ---- Card builders (Feishu Card 2.0) ----
 
@@ -1743,6 +1745,11 @@ func runBotMode() {
 
 	ctx, cancel := stdctx.WithCancel(stdctx.Background())
 	defer cancel()
+	botIsland = island.Start(ctx)
+	defer func() {
+		botIsland.Close()
+		botIsland = island.Noop()
+	}()
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -2111,7 +2118,18 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 		log.Printf("[收到消息] 跳过重复投递: %s", msg.MessageID)
 		return
 	}
+
+	islandID := botIslandTaskID(msg)
+	islandTitle := botIslandTitle(msg, initialLabel)
+	islandVisible := msg.ChatType != "group" || msg.IsMentioned
+	islandSettled := false
+	if islandVisible {
+		publishBotIsland(islandID, island.PhaseReceived, islandTitle, "收到新消息", true)
+	}
 	if msg.MsgType == "image" {
+		if islandVisible {
+			publishBotIsland(islandID, island.PhaseTool, islandTitle, "正在理解图片", true)
+		}
 		trace.Span("image_understanding")
 		if desc := understandIncomingImage(ctx, cfg, fs, msg, mem); desc != "" {
 			msg.Content = strings.TrimSpace(msg.Content + "\n图片理解：" + desc)
@@ -2125,6 +2143,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	// Passive group messages are judged by DeepSeek in planReply.
 	intent := IntentNone
 	if msg.ChatType != "group" || msg.IsMentioned {
+		publishBotIsland(islandID, island.PhasePlanning, islandTitle, "正在理解意图", true)
 		isRecentMediaSearch := st.LastImageQuery != "" && time.Since(st.LastActiveAt) < 5*time.Minute
 		intent = classifyIntent(ctx, llmClient, msg.Content, isRecentMediaSearch)
 	}
@@ -2139,8 +2158,20 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 		plan.ShouldReply, plan.UseMemory, plan.MemoryQuery, plan.MemoryTopK, plan.IncludeChat, plan.IncludeMedia,
 		plan.RecentLimit, plan.ContextMaxChars, plan.UseGraph, plan.TemporalAlign, plan.ReplyStyle, plan.Reason)
 	if !plan.ShouldReply {
+		if islandVisible {
+			publishBotIsland(islandID, island.PhaseReceived, islandTitle, "", false)
+		}
 		return
 	}
+	if !islandVisible {
+		islandVisible = true
+		publishBotIsland(islandID, island.PhaseReceived, islandTitle, "准备回复群聊", true)
+	}
+	defer func() {
+		if islandVisible && !islandSettled {
+			publishBotIsland(islandID, island.PhaseCompleted, islandTitle, "处理完成", true)
+		}
+	}()
 	if intent == IntentNone && plan.UseMedia {
 		intent = IntentMedia
 	}
@@ -2153,6 +2184,9 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	}
 
 	// Handle intent-based tools first
+	if intent != IntentNone {
+		publishBotIsland(islandID, island.PhaseTool, islandTitle, botIslandToolDetail(intent), true)
+	}
 	switch intent {
 	case IntentGitHub:
 		handleGitHubIntent(ctx, cfg, fs, msg, thinkReactID, llmClient, prof)
@@ -2194,6 +2228,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	// Search relevant memories
 	var memories []string
 	if mem != nil && plan.UseMemory {
+		publishBotIsland(islandID, island.PhaseMemory, islandTitle, "正在检索相关记忆", true)
 		trace.Span("search_memory")
 		searchQuery := strings.TrimSpace(plan.MemoryQuery)
 		if searchQuery == "" {
@@ -2243,6 +2278,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	llmMsgs := buildChatMessages(prof, mem, msg.Content, currentSender, msg.MessageID, recentMsgs, memories, replyStyleInstruction(plan, *st), budget, label)
 
 	trace.Span("deepseek_call")
+	publishBotIsland(islandID, island.PhaseGenerating, islandTitle, "正在调用火山方舟", true)
 
 	var reply string
 	var err error
@@ -2259,6 +2295,8 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 
 	if err != nil {
 		log.Printf("[LLM] 调用失败: %v", err)
+		publishBotIsland(islandID, island.PhaseError, islandTitle, "模型调用失败", true)
+		islandSettled = true
 		cleanupReaction(ctx, fs, msg, thinkReactID)
 		return
 	}
@@ -2267,6 +2305,8 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 
 	if cfg.DryRun {
 		log.Printf("[DRY RUN] 回复: %s", reply)
+		publishBotIsland(islandID, island.PhaseCompleted, islandTitle, "DRY RUN 已完成", true)
+		islandSettled = true
 		cleanupReaction(ctx, fs, msg, thinkReactID)
 		return
 	}
@@ -2277,16 +2317,30 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 			reply = emptyReplyPlaceholder
 		}
 		if msg.MessageID != "" {
-			if m, _ := fs.ReplyText(ctx, reply, msg.MessageID); m != "" {
+			m, replyErr := fs.ReplyText(ctx, reply, msg.MessageID)
+			if replyErr != nil {
+				log.Printf("[回复] 发送失败: %v", replyErr)
+				publishBotIsland(islandID, island.PhaseError, islandTitle, "回复发送失败", true)
+				islandSettled = true
+				cleanupReaction(ctx, fs, msg, thinkReactID)
+				return
+			}
+			if m != "" {
 				fs.NoteSent(msg.ChatID, m)
 			}
 		} else {
 			if _, sendErr := fs.SendText(ctx, reply, msg.ChatID); sendErr != nil {
 				log.Printf("[回复] 发送失败: %v", sendErr)
+				publishBotIsland(islandID, island.PhaseError, islandTitle, "回复发送失败", true)
+				islandSettled = true
+				cleanupReaction(ctx, fs, msg, thinkReactID)
+				return
 			}
 		}
 	}
 	convoState.MarkBotReply(msg.ChatID)
+	publishBotIsland(islandID, island.PhaseCompleted, islandTitle, "回复已发送", true)
+	islandSettled = true
 
 	// Cleanup thinking reaction and add content emoji
 	cleanupReaction(ctx, fs, msg, thinkReactID)
@@ -2346,6 +2400,59 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 			}
 		}
 	}
+}
+
+func botIslandTaskID(msg feishu.Message) string {
+	if id := strings.TrimSpace(msg.MessageID); id != "" {
+		return id
+	}
+	if id := strings.TrimSpace(msg.ChatID); id != "" {
+		return id
+	}
+	return fmt.Sprintf("message-%d", time.Now().UnixNano())
+}
+
+func botIslandTitle(msg feishu.Message, sender string) string {
+	chatKind := "飞书私聊"
+	if msg.ChatType == "group" {
+		chatKind = "飞书群聊"
+	}
+	sender = strings.TrimSpace(sender)
+	if sender == "" {
+		return chatKind
+	}
+	return sender + " · " + chatKind
+}
+
+func botIslandToolDetail(intent Intent) string {
+	switch intent {
+	case IntentGitHub:
+		return "正在查询 GitHub 动态"
+	case IntentHealth:
+		return "正在执行健康检查"
+	case IntentMemoryAudit:
+		return "正在审计记忆"
+	case IntentSearch:
+		return "正在联网搜索"
+	case IntentStatus:
+		return "正在读取电脑状态"
+	case IntentMedia:
+		return "正在检索图片记忆"
+	case IntentRecall:
+		return "正在撤回消息"
+	default:
+		return "正在使用工具"
+	}
+}
+
+func publishBotIsland(id string, phase island.Phase, title, detail string, visible bool) {
+	botIsland.Publish(island.Event{
+		ID:      id,
+		Phase:   phase,
+		Title:   title,
+		Detail:  detail,
+		Visible: visible,
+	})
 }
 
 func handleGitHubIntent(ctx stdctx.Context, cfg *config.Config, fs *feishu.Client, msg feishu.Message, reactID string, llmClient *llm.Client, prof *profile.Profile) {
