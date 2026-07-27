@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestGetEnv(t *testing.T) {
 	t.Setenv("TEST_KEY", "test_value")
@@ -39,6 +42,17 @@ func TestGetEnvInt(t *testing.T) {
 	}
 }
 
+func TestGetEnvDurationUnit(t *testing.T) {
+	t.Setenv("TEST_HOURS", "24")
+	if got := getEnvDurationUnit("TEST_HOURS", time.Hour, time.Hour); got != 24*time.Hour {
+		t.Fatalf("hours=%s, want 24h", got)
+	}
+	t.Setenv("TEST_MINUTES", "15m")
+	if got := getEnvDurationUnit("TEST_MINUTES", time.Hour, time.Minute); got != 15*time.Minute {
+		t.Fatalf("minutes=%s, want 15m", got)
+	}
+}
+
 func TestSplitEnv(t *testing.T) {
 	if got := splitEnv("a,b,c", ","); len(got) != 3 {
 		t.Errorf("splitEnv len = %d, want 3", len(got))
@@ -56,5 +70,44 @@ func TestNormalizeJDBCMySQLDSN(t *testing.T) {
 	want := "root@tcp(127.0.0.1:2881)/companion_memory?parseTime=true&charset=utf8mb4"
 	if got != want {
 		t.Errorf("normalizeJDBCMySQLDSN = %q, want %q", got, want)
+	}
+}
+
+func TestLLMProviderDefaults(t *testing.T) {
+	tests := []struct {
+		provider string
+		protocol string
+		baseURL  string
+	}{
+		{"anthropic", "anthropic", "https://api.anthropic.com"},
+		{"openai", "openai", "https://api.openai.com"},
+		{"deepseek", "openai", "https://api.deepseek.com"},
+		{"volcengine-agent-plan", "openai", "https://ark.cn-beijing.volces.com/api/plan/v3"},
+		{"auto", "auto", "https://api.deepseek.com"},
+	}
+	for _, test := range tests {
+		protocol, baseURL, model := llmProviderDefaults(test.provider)
+		if protocol != test.protocol || baseURL != test.baseURL || model == "" {
+			t.Errorf("%s defaults = (%q, %q, %q)", test.provider, protocol, baseURL, model)
+		}
+	}
+}
+
+func TestLLMProviderAPIKeyPrefersMatchingProvider(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "anthropic-key")
+	t.Setenv("OPENAI_API_KEY", "openai-key")
+	t.Setenv("DEEPSEEK_API_KEY", "deepseek-key")
+	t.Setenv("ARK_AGENT_PLAN_API_KEY", "ark-key")
+
+	tests := map[string]string{
+		"anthropic":             "anthropic-key",
+		"openai":                "openai-key",
+		"deepseek":              "deepseek-key",
+		"volcengine-agent-plan": "ark-key",
+	}
+	for provider, want := range tests {
+		if got := llmProviderAPIKey(provider, "auto"); got != want {
+			t.Errorf("%s key = %q, want %q", provider, got, want)
+		}
 	}
 }

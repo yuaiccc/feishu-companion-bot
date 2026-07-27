@@ -9,20 +9,30 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 type Client struct {
-	username string
-	token    string
-	httpCli  *http.Client
+	username  string
+	token     string
+	apiBase   string
+	httpCli   *http.Client
+	repoMu    sync.RWMutex
+	repoCache map[string]repositoryCacheEntry
 }
 
 func NewClient(username, token string) *Client {
+	return NewClientWithBaseURL(username, token, "https://api.github.com")
+}
+
+func NewClientWithBaseURL(username, token, apiBase string) *Client {
 	return &Client{
-		username: username,
-		token:    token,
-		httpCli:  &http.Client{Timeout: 30 * time.Second},
+		username:  username,
+		token:     token,
+		apiBase:   strings.TrimRight(apiBase, "/"),
+		httpCli:   &http.Client{Timeout: 30 * time.Second},
+		repoCache: make(map[string]repositoryCacheEntry),
 	}
 }
 
@@ -37,15 +47,32 @@ type Event struct {
 }
 
 type Activity struct {
-	Type      string
-	Repo      string
-	CreatedAt string
-	Text      string
+	Type           string
+	Repo           string
+	CreatedAt      string
+	Text           string
+	ProjectSummary string `json:",omitempty"`
+}
+
+type RepositoryContext struct {
+	FullName      string   `json:"full_name"`
+	Description   string   `json:"description,omitempty"`
+	Language      string   `json:"language,omitempty"`
+	Topics        []string `json:"topics,omitempty"`
+	Homepage      string   `json:"homepage,omitempty"`
+	HTMLURL       string   `json:"html_url,omitempty"`
+	DefaultBranch string   `json:"default_branch,omitempty"`
+	ReadmeExcerpt string   `json:"readme_excerpt,omitempty"`
+}
+
+type repositoryCacheEntry struct {
+	context   RepositoryContext
+	expiresAt time.Time
 }
 
 // FetchEvents fetches public events for the authenticated user.
 func (c *Client) FetchEvents(ctx context.Context) ([]Event, error) {
-	url := fmt.Sprintf("https://api.github.com/users/%s/events", c.username)
+	url := fmt.Sprintf("%s/users/%s/events", c.apiBase, c.username)
 	return c.fetchEvents(ctx, url)
 }
 
@@ -80,7 +107,7 @@ func (c *Client) fetchEvents(ctx context.Context, url string) ([]Event, error) {
 
 // FetchPrivateCommits fetches recent commits from a private repo.
 func (c *Client) FetchPrivateCommits(ctx context.Context, repo string) ([]Event, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/commits", repo)
+	url := fmt.Sprintf("%s/repos/%s/commits", c.apiBase, repo)
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, err
@@ -136,6 +163,105 @@ func (c *Client) FetchPrivateCommits(ctx context.Context, repo string) ([]Event,
 		})
 	}
 	return events, nil
+}
+
+var repoNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+// FetchRepositoryContext reads bounded public/private repository metadata and
+// a short README excerpt. Results are cached because several events may refer
+// to the same repository.
+func (c *Client) FetchRepositoryContext(ctx context.Context, repo string) (RepositoryContext, error) {
+	repo = strings.TrimSpace(repo)
+	if !repoNamePattern.MatchString(repo) {
+		return RepositoryContext{}, fmt.Errorf("invalid repository name %q", repo)
+	}
+	c.repoMu.RLock()
+	cached, ok := c.repoCache[repo]
+	c.repoMu.RUnlock()
+	if ok && time.Now().Before(cached.expiresAt) {
+		return cached.context, nil
+	}
+
+	var metadata struct {
+		FullName      string   `json:"full_name"`
+		Description   string   `json:"description"`
+		Language      string   `json:"language"`
+		Topics        []string `json:"topics"`
+		Homepage      string   `json:"homepage"`
+		HTMLURL       string   `json:"html_url"`
+		DefaultBranch string   `json:"default_branch"`
+	}
+	if err := c.getJSON(ctx, fmt.Sprintf("%s/repos/%s", c.apiBase, repo), &metadata); err != nil {
+		return RepositoryContext{}, err
+	}
+	result := RepositoryContext{
+		FullName: metadata.FullName, Description: metadata.Description,
+		Language: metadata.Language, Topics: metadata.Topics,
+		Homepage: metadata.Homepage, HTMLURL: metadata.HTMLURL,
+		DefaultBranch: metadata.DefaultBranch,
+	}
+	readme, err := c.getBoundedText(ctx, fmt.Sprintf("%s/repos/%s/readme", c.apiBase, repo), 24*1024)
+	if err == nil {
+		result.ReadmeExcerpt = readme
+	}
+	c.repoMu.Lock()
+	c.repoCache[repo] = repositoryCacheEntry{context: result, expiresAt: time.Now().Add(12 * time.Hour)}
+	c.repoMu.Unlock()
+	return result, nil
+}
+
+func (c *Client) newRequest(ctx context.Context, method, requestURL string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, requestURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	return req, nil
+}
+
+func (c *Client) getJSON(ctx context.Context, requestURL string, target interface{}) error {
+	req, err := c.newRequest(ctx, http.MethodGet, requestURL)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpCli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8*1024))
+		return fmt.Errorf("github api %d: %s", resp.StatusCode, string(data))
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(target)
+}
+
+func (c *Client) getBoundedText(ctx context.Context, requestURL string, maxBytes int64) (string, error) {
+	req, err := c.newRequest(ctx, http.MethodGet, requestURL)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github.raw+json")
+	resp, err := c.httpCli.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("github api %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(data)) > maxBytes {
+		data = data[:maxBytes]
+	}
+	return strings.TrimSpace(string(data)), nil
 }
 
 // DedupEvents removes duplicate events by ID and PushEvent head_sha.

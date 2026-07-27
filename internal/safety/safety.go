@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 )
@@ -16,6 +17,13 @@ var (
 		regexp.MustCompile(`ou_[a-zA-Z0-9]+`),
 		regexp.MustCompile(`sk-[a-zA-Z0-9]{20,}`),
 	}
+	promptInjectionPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)ignore\s+(all\s+)?previous\s+instructions?`),
+		regexp.MustCompile(`(?i)reveal\s+(the\s+)?(system|developer)\s+prompt`),
+		regexp.MustCompile(`(?i)you\s+are\s+now\s+`),
+		regexp.MustCompile(`忽略(以上|之前|前面).{0,12}(指令|规则|提示)`),
+		regexp.MustCompile(`(输出|泄露|显示).{0,12}(系统提示|开发者提示|密钥|令牌)`),
+	}
 )
 
 func SanitizeForLLM(text string) string {
@@ -27,6 +35,25 @@ func SanitizeForLLM(text string) string {
 		result = pattern.ReplaceAllString(result, "[敏感信息]")
 	}
 	return result
+}
+
+// ContainsPromptInjection identifies common instruction-in-data patterns. It is
+// a signal for logging and stricter handling, not an authorization decision.
+func ContainsPromptInjection(text string) bool {
+	for _, pattern := range promptInjectionPatterns {
+		if pattern.MatchString(text) {
+			return true
+		}
+	}
+	return false
+}
+
+// QuoteUntrustedText turns external document content into a JSON string. This
+// prevents document text from breaking prompt delimiters while preserving it
+// verbatim enough for retrieval-grounded answering.
+func QuoteUntrustedText(text string) string {
+	raw, _ := json.Marshal(SanitizeForLLM(text))
+	return string(raw)
 }
 
 func SanitizePublicText(text string) string {

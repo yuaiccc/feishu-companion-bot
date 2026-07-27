@@ -73,7 +73,7 @@ func main() {
 }
 
 func runQualityAudit(cfg *config.Config, store memory.MemoryStore, apply bool, threshold float64) {
-	client := llm.NewClient(cfg.DeepSeekAPIKey, cfg.DeepSeekBaseURL, cfg.DeepSeekModel)
+	client := llm.NewClientWithProtocol(cfg.DeepSeekAPIKey, cfg.DeepSeekBaseURL, cfg.DeepSeekModel, cfg.LLMProtocol)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	report, err := memoryquality.New(client).Audit(ctx, store.All())

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -25,6 +27,24 @@ import (
 )
 
 var mentionRegex = regexp.MustCompile(`@_user_\d+`)
+var sdkCredentialRegex = regexp.MustCompile(`(?i)(access_key|ticket|token)=([^&\s]+)`)
+
+type safeSDKLogger struct{}
+
+func (safeSDKLogger) Debug(context.Context, ...interface{}) {}
+func (safeSDKLogger) Info(context.Context, ...interface{})  {}
+
+func (safeSDKLogger) Warn(_ context.Context, args ...interface{}) {
+	log.Printf("[飞书SDK] %s", redactSDKLog(fmt.Sprint(args...)))
+}
+
+func (safeSDKLogger) Error(_ context.Context, args ...interface{}) {
+	log.Printf("[飞书SDK] %s", redactSDKLog(fmt.Sprint(args...)))
+}
+
+func redactSDKLog(message string) string {
+	return sdkCredentialRegex.ReplaceAllString(message, "$1=[REDACTED]")
+}
 
 // ---- Types ----
 
@@ -34,6 +54,8 @@ type Message struct {
 	MsgType     string
 	Content     string
 	ImageKey    string
+	FileKey     string
+	FileName    string
 	Sender      string
 	IsOwner     bool
 	ChatID      string
@@ -398,6 +420,49 @@ func (c *Client) DownloadImage(ctx context.Context, imageKey string) ([]byte, er
 	return data, nil
 }
 
+// DownloadMessageFile downloads a file attached to a message. The hard byte
+// limit protects the bot from buffering arbitrarily large untrusted uploads.
+func (c *Client) DownloadMessageFile(ctx context.Context, messageID, fileKey string, maxBytes int64) ([]byte, error) {
+	if messageID == "" || fileKey == "" {
+		return nil, fmt.Errorf("empty message id or file key")
+	}
+	if maxBytes <= 0 {
+		maxBytes = 25 * 1024 * 1024
+	}
+	if err := c.refreshToken(ctx); err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf(
+		"https://open.feishu.cn/open-apis/im/v1/messages/%s/resources/%s?type=file",
+		url.PathEscape(messageID), url.PathEscape(fileKey),
+	)
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.httpCli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 800))
+		return nil, fmt.Errorf("download message file http %d: %s", resp.StatusCode, string(snippet))
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("file exceeds limit: %d > %d bytes", resp.ContentLength, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds limit: more than %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
 func (c *Client) RecognizeImageText(ctx context.Context, image []byte, cooldown time.Duration) ([]string, error) {
 	if len(image) == 0 {
 		return nil, fmt.Errorf("empty image")
@@ -615,12 +680,15 @@ func (c *Client) ListMessages(ctx context.Context, chatID string, limit int) ([]
 			if item.Sender.SenderType == "app" {
 				senderID = c.botOpenID
 			}
+			fileKey, fileName := ExtractFileInfo(item.MsgType, item.Body.Content)
 			out = append(out, Message{
 				MessageID: item.MessageID,
 				Time:      FormatTime(item.CreateTime),
 				MsgType:   item.MsgType,
 				Content:   content,
 				ImageKey:  ExtractImageKey(item.MsgType, item.Body.Content),
+				FileKey:   fileKey,
+				FileName:  fileName,
 				Sender:    senderID,
 				IsOwner:   senderID == c.ownerOpenID,
 				ChatID:    chatID,
@@ -662,7 +730,13 @@ func (c *Client) StartListening(ctx context.Context, handlers Handlers) error {
 		return &callback.CardActionTriggerResponse{}, nil
 	})
 
-	wsCli := larkws.NewClient(c.appID, c.appSecret, larkws.WithEventHandler(d))
+	wsCli := larkws.NewClient(
+		c.appID,
+		c.appSecret,
+		larkws.WithEventHandler(d),
+		larkws.WithLogLevel(larkcore.LogLevelWarn),
+		larkws.WithLogger(safeSDKLogger{}),
+	)
 	return wsCli.Start(ctx)
 }
 
@@ -675,10 +749,14 @@ func adaptMessageEvent(event *larkim.P2MessageReceiveV1, c *Client) (Message, bo
 	es := event.Event.Sender
 
 	msgType := derefStr(em.MessageType)
-	content := TrimMention(ExtractText(msgType, derefStr(em.Content)))
+	rawContent := derefStr(em.Content)
+	fileKey, fileName := ExtractFileInfo(msgType, rawContent)
+	content := TrimMention(ExtractText(msgType, rawContent))
 	if content == "" {
 		if msgType == "image" {
 			content = "发来了一张图片"
+		} else if msgType == "file" && fileName != "" {
+			content = "发来文件：" + fileName
 		} else {
 			content = "只叫了你一声"
 		}
@@ -706,6 +784,8 @@ func adaptMessageEvent(event *larkim.P2MessageReceiveV1, c *Client) (Message, bo
 		MsgType:     msgType,
 		Content:     content,
 		ImageKey:    ExtractImageKey(msgType, derefStr(em.Content)),
+		FileKey:     fileKey,
+		FileName:    fileName,
 		Sender:      senderOpenID,
 		IsOwner:     senderOpenID == c.ownerOpenID,
 		ChatID:      derefStr(em.ChatId),
@@ -841,6 +921,29 @@ func ExtractImageKey(msgType, content string) string {
 		}
 	}
 	return ""
+}
+
+func ExtractFileInfo(msgType, content string) (fileKey, fileName string) {
+	if msgType != "file" || content == "" {
+		return "", ""
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal([]byte(content), &payload); err != nil {
+		return "", ""
+	}
+	for _, key := range []string{"file_key", "fileKey", "key"} {
+		if value, ok := payload[key].(string); ok {
+			fileKey = value
+			break
+		}
+	}
+	for _, key := range []string{"file_name", "fileName", "name"} {
+		if value, ok := payload[key].(string); ok {
+			fileName = value
+			break
+		}
+	}
+	return fileKey, fileName
 }
 
 func extractOCRTexts(data json.RawMessage) []string {

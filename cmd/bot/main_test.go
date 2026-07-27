@@ -14,6 +14,8 @@ import (
 
 	"feishu-companion-bot/internal/config"
 	ctxmgr "feishu-companion-bot/internal/context"
+	"feishu-companion-bot/internal/feishu"
+	"feishu-companion-bot/internal/github"
 	"feishu-companion-bot/internal/llm"
 	"feishu-companion-bot/internal/memory"
 	"feishu-companion-bot/internal/profile"
@@ -31,6 +33,44 @@ func (m *mockMemoryStore) All() []memory.Memory {
 func (m *mockMemoryStore) Add(mem memory.Memory) error {
 	m.items = append(m.items, mem)
 	return nil
+}
+
+func TestBotIslandMetadataExcludesMessageContent(t *testing.T) {
+	msg := feishu.Message{
+		MessageID: "om_test",
+		ChatID:    "oc_test",
+		ChatType:  "group",
+		Content:   "不应该出现在灵动岛里的私密消息",
+	}
+
+	if got := botIslandTaskID(msg); got != "om_test" {
+		t.Fatalf("botIslandTaskID() = %q, want message id", got)
+	}
+	title := botIslandTitle(msg, "小许")
+	if title != "小许 · 飞书群聊" {
+		t.Fatalf("botIslandTitle() = %q", title)
+	}
+	if strings.Contains(title, msg.Content) {
+		t.Fatal("island title leaked message content")
+	}
+}
+
+func TestBotIslandToolDetail(t *testing.T) {
+	tests := map[Intent]string{
+		IntentGitHub:      "正在查询 GitHub 动态",
+		IntentHealth:      "正在执行健康检查",
+		IntentMemoryAudit: "正在审计记忆",
+		IntentSearch:      "正在联网搜索",
+		IntentStatus:      "正在读取电脑状态",
+		IntentMedia:       "正在检索图片记忆",
+		IntentRecall:      "正在撤回消息",
+		IntentDocument:    "正在检索本地文档",
+	}
+	for intent, want := range tests {
+		if got := botIslandToolDetail(intent); got != want {
+			t.Errorf("botIslandToolDetail(%q) = %q, want %q", intent, got, want)
+		}
+	}
 }
 
 func (m *mockMemoryStore) Delete(id string) error {
@@ -159,6 +199,24 @@ func TestLLMClassifyIntent(t *testing.T) {
 				t.Logf("Passed: input '%s' -> intent '%s'", tc.input, result)
 			}
 		})
+	}
+}
+
+func TestClassifyIntentUsesStandardFunctionCall(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request llm.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if len(request.Tools) == 0 {
+			t.Fatal("expected standard tools in intent request")
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_doc","type":"function","function":{"name":"search_documents","arguments":"{\"query\":\"论文结论\"}"}}]}}]}`))
+	}))
+	defer server.Close()
+	client := llm.NewClient("test-key", server.URL, "test-model")
+	if got := classifyIntent(context.Background(), client, "这份 PDF 的结论是什么？", false); got != IntentDocument {
+		t.Fatalf("intent=%q, want %q", got, IntentDocument)
 	}
 }
 
@@ -849,6 +907,65 @@ func TestDeerFlowHTTPSearch(t *testing.T) {
 	}
 	if results[0].URL != "https://example.com/deepseek-v3" {
 		t.Errorf("Expected URL to match, got %q", results[0].URL)
+	}
+}
+
+func TestPassiveAssistantHonorsQuietPeriodAndCooldown(t *testing.T) {
+	p := NewPassiveAssistant(time.Hour, 30*time.Minute)
+	p.lastGroupMsgTime = time.Now().Add(-31 * time.Minute)
+	if !p.ShouldSendProactiveTopic() {
+		t.Fatal("expected a topic after the group has been quiet")
+	}
+	p.MarkTopicSent()
+	if p.ShouldSendProactiveTopic() {
+		t.Fatal("should not send again during the configured cooldown")
+	}
+	p.lastTopicSent = time.Now().Add(-2 * time.Hour)
+	p.OnMessage(feishu.Message{ChatType: "group"})
+	if p.ShouldSendProactiveTopic() {
+		t.Fatal("should wait for the configured quiet period after a group message")
+	}
+	p.Snooze(time.Hour)
+	p.lastGroupMsgTime = time.Now().Add(-31 * time.Minute)
+	if p.ShouldSendProactiveTopic() {
+		t.Fatal("should honor a user-requested snooze")
+	}
+}
+
+func TestBuildProactiveTopicCardHasUsefulActions(t *testing.T) {
+	card := buildProactiveTopicCard()
+	encoded, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("marshal proactive card: %v", err)
+	}
+	for _, action := range []string{"proactive_continue", "proactive_github", "proactive_snooze"} {
+		if !strings.Contains(string(encoded), action) {
+			t.Errorf("card missing action %q", action)
+		}
+	}
+	if strings.Contains(string(encoded), "最近有没有什么想聊") {
+		t.Error("card must not use the old generic greeting")
+	}
+}
+
+func TestBuildGitHubActivitySentenceIncludesEveryProjectSummary(t *testing.T) {
+	activities := []github.Activity{
+		{
+			Repo: "owner/one", CreatedAt: "07-27 23:10",
+			Text:           "向 owner/one 推送了 1 个提交",
+			ProjectSummary: "这是文档检索机器人；这次新增 PDF 解析",
+		},
+		{
+			Repo: "owner/two", CreatedAt: "07-27 23:09",
+			Text:           "收藏了 owner/two",
+			ProjectSummary: "这是向量数据库；本次动态是收藏项目",
+		},
+	}
+	got := buildGitHubActivitySentence(activities, "三哥")
+	for _, expected := range []string{"owner/one", "PDF 解析", "owner/two", "向量数据库"} {
+		if !strings.Contains(got, expected) {
+			t.Fatalf("summary missing %q: %s", expected, got)
+		}
 	}
 }
 
