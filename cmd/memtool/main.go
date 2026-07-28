@@ -25,7 +25,7 @@ func main() {
 	showVis := flag.Bool("show-vis", false, "显示可见性标签")
 	migrateJSON := flag.Bool("migrate-json", false, "将当前 profile 的 JSON 记忆迁移到数据库记忆库")
 	diagnose := flag.Bool("diagnose", false, "检查数据库版本、向量覆盖率和索引")
-	qualityAudit := flag.Bool("quality-audit", false, "使用 DeepSeek 审计记忆质量并生成报告")
+	qualityAudit := flag.Bool("quality-audit", false, "使用当前 LLM 审计记忆质量并生成报告")
 	qualityApply := flag.Bool("quality-apply", false, "执行高置信度的审计建议")
 	qualityThreshold := flag.Float64("quality-threshold", 0.92, "执行删除/改写的最低置信度")
 	flag.Parse()
@@ -150,10 +150,11 @@ func diagnoseDatabase(store memory.MemoryStore) {
 }
 
 func openMemoryStore(cfg *config.Config) (memory.MemoryStore, error) {
-	var embedder memory.Embedder
-	if cfg.OllamaModel != "" {
-		embedder = memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel)
-	}
+	embedder := memory.NewProviderEmbedder(
+		cfg.MemoryEmbeddingProvider, cfg.MemoryEmbeddingBaseURL,
+		cfg.MemoryEmbeddingAPIKey, cfg.MemoryEmbeddingModel,
+		cfg.OllamaBaseURL, cfg.OllamaModel, cfg.MemoryEmbeddingDimension,
+	)
 	if cfg.MemoryDatabaseDSN != "" {
 		return memory.NewDatabaseStore(memory.DatabaseOptions{
 			DSN:                   cfg.MemoryDatabaseDSN,

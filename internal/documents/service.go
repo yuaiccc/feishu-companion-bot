@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -21,21 +22,29 @@ import (
 )
 
 type Config struct {
-	StorageDir    string
-	MinerUCommand string
-	Backend       string
-	ModelSource   string
-	Timeout       time.Duration
-	ChunkChars    int
-	Overlap       int
+	StorageDir            string
+	MinerUCommand         string
+	Backend               string
+	ModelSource           string
+	Timeout               time.Duration
+	ChunkChars            int
+	Overlap               int
+	RetrievalBackend      string
+	LightRAGBaseURL       string
+	LightRAGAPIKey        string
+	LightRAGQueryMode     string
+	LightRAGTimeout       time.Duration
+	LightRAGIngestTimeout time.Duration
+	FallbackLocal         bool
 }
 
 type Document struct {
-	ID         string `json:"id"`
-	FileName   string `json:"file_name"`
-	SourcePath string `json:"source_path"`
-	ParsedAt   int64  `json:"parsed_at"`
-	ChunkCount int    `json:"chunk_count"`
+	ID           string `json:"id"`
+	FileName     string `json:"file_name"`
+	SourcePath   string `json:"source_path"`
+	ParsedAt     int64  `json:"parsed_at"`
+	ChunkCount   int    `json:"chunk_count"`
+	RemoteSource string `json:"remote_source,omitempty"`
 }
 
 type Chunk struct {
@@ -71,6 +80,7 @@ type Service struct {
 	mu        sync.RWMutex
 	data      indexData
 	indexPath string
+	lightRAG  *lightRAGClient
 }
 
 func NewService(cfg Config, embedder memory.Embedder) (*Service, error) {
@@ -89,7 +99,11 @@ func NewService(cfg Config, embedder memory.Embedder) (*Service, error) {
 	if cfg.Backend == "" {
 		cfg.Backend = "pipeline"
 	}
-	if embedder == nil {
+	cfg.RetrievalBackend = strings.ToLower(strings.TrimSpace(cfg.RetrievalBackend))
+	if cfg.RetrievalBackend == "" {
+		cfg.RetrievalBackend = "local"
+	}
+	if embedder == nil && (cfg.RetrievalBackend != "lightrag" || cfg.FallbackLocal) {
 		return nil, fmt.Errorf("document RAG requires an embedder")
 	}
 	if err := os.MkdirAll(cfg.StorageDir, 0700); err != nil {
@@ -103,6 +117,15 @@ func NewService(cfg Config, embedder memory.Embedder) (*Service, error) {
 	s := &Service{
 		cfg: cfg, embedder: embedder,
 		indexPath: filepath.Join(cfg.StorageDir, "index.json"),
+	}
+	if cfg.RetrievalBackend == "lightrag" {
+		client, err := newLightRAGClient(cfg.LightRAGBaseURL, cfg.LightRAGAPIKey, cfg.LightRAGQueryMode, cfg.LightRAGTimeout)
+		if err != nil {
+			return nil, err
+		}
+		s.lightRAG = client
+	} else if cfg.RetrievalBackend != "local" {
+		return nil, fmt.Errorf("unsupported document retrieval backend %q", cfg.RetrievalBackend)
 	}
 	if raw, err := os.ReadFile(s.indexPath); err == nil {
 		if err := json.Unmarshal(raw, &s.data); err != nil {
@@ -130,6 +153,36 @@ func (s *Service) IngestPDF(ctx context.Context, fileName string, data []byte) (
 	for _, existing := range s.data.Documents {
 		if existing.ID == documentID {
 			s.mu.RUnlock()
+			if s.lightRAG != nil && existing.RemoteSource == "" {
+				markdownPath, markdownErr := largestMarkdown(filepath.Join(s.cfg.StorageDir, "parsed", documentID))
+				if markdownErr != nil {
+					return Document{}, fmt.Errorf("find parsed Markdown for LightRAG sync: %w", markdownErr)
+				}
+				raw, readErr := os.ReadFile(markdownPath)
+				if readErr != nil {
+					return Document{}, fmt.Errorf("read parsed Markdown for LightRAG sync: %w", readErr)
+				}
+				remoteSource, remoteErr := s.indexWithLightRAG(ctx, documentID, existing.FileName, string(raw))
+				if remoteErr != nil {
+					if !s.cfg.FallbackLocal {
+						return Document{}, remoteErr
+					}
+					return existing, nil
+				}
+				s.mu.Lock()
+				for i := range s.data.Documents {
+					if s.data.Documents[i].ID == documentID {
+						s.data.Documents[i].RemoteSource = remoteSource
+						existing = s.data.Documents[i]
+						break
+					}
+				}
+				flushErr := s.flushLocked()
+				s.mu.Unlock()
+				if flushErr != nil {
+					return Document{}, flushErr
+				}
+			}
 			return existing, nil
 		}
 	}
@@ -153,20 +206,33 @@ func (s *Service) IngestPDF(ctx context.Context, fileName string, data []byte) (
 	}
 
 	indexed := make([]Chunk, 0, len(chunks))
-	for i, part := range chunks {
-		vec, embedErr := s.embedder.Embed(part.Text)
-		if embedErr != nil {
-			return Document{}, fmt.Errorf("embed chunk %d: %w", i+1, embedErr)
+	if s.embedder != nil {
+		for i, part := range chunks {
+			vec, embedErr := s.embedder.Embed(part.Text)
+			if embedErr != nil {
+				return Document{}, fmt.Errorf("embed chunk %d: %w", i+1, embedErr)
+			}
+			indexed = append(indexed, Chunk{
+				ID: fmt.Sprintf("chunk-%d", i+1), DocumentID: documentID,
+				FileName: fileName, Section: part.Section, Ordinal: i + 1,
+				Text: part.Text, Embedding: vec,
+			})
 		}
-		indexed = append(indexed, Chunk{
-			ID: fmt.Sprintf("chunk-%d", i+1), DocumentID: documentID,
-			FileName: fileName, Section: part.Section, Ordinal: i + 1,
-			Text: part.Text, Embedding: vec,
-		})
+	}
+	remoteSource := ""
+	if s.lightRAG != nil {
+		remoteSource, err = s.indexWithLightRAG(ctx, documentID, fileName, markdown)
+		remoteErr := err
+		if remoteErr != nil {
+			if !s.cfg.FallbackLocal {
+				return Document{}, fmt.Errorf("index with LightRAG: %w", remoteErr)
+			}
+			remoteSource = ""
+		}
 	}
 	doc := Document{
 		ID: documentID, FileName: fileName, SourcePath: sourcePath,
-		ParsedAt: time.Now().Unix(), ChunkCount: len(indexed),
+		ParsedAt: time.Now().Unix(), ChunkCount: len(chunks), RemoteSource: remoteSource,
 	}
 	s.mu.Lock()
 	s.data.Documents = append(s.data.Documents, doc)
@@ -179,13 +245,50 @@ func (s *Service) IngestPDF(ctx context.Context, fileName string, data []byte) (
 	return doc, nil
 }
 
+func (s *Service) indexWithLightRAG(ctx context.Context, documentID, fileName, markdown string) (string, error) {
+	remoteSource := documentID + "-" + strings.TrimSuffix(fileName, filepath.Ext(fileName)) + ".md"
+	ingestTimeout := s.cfg.LightRAGIngestTimeout
+	if ingestTimeout <= 0 {
+		ingestTimeout = 15 * time.Minute
+	}
+	remoteCtx, cancel := context.WithTimeout(ctx, ingestTimeout)
+	defer cancel()
+	trackID, err := s.lightRAG.insertText(remoteCtx, markdown, remoteSource)
+	if errors.Is(err, errLightRAGDuplicate) {
+		return remoteSource, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("index with LightRAG: %w", err)
+	}
+	if err := s.lightRAG.waitForTrack(remoteCtx, trackID); err != nil {
+		return "", fmt.Errorf("index with LightRAG: %w", err)
+	}
+	return remoteSource, nil
+}
+
 func (s *Service) Search(query string, topK int) ([]SearchResult, error) {
+	return s.SearchContext(context.Background(), query, topK)
+}
+
+func (s *Service) SearchContext(ctx context.Context, query string, topK int) ([]SearchResult, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
 	}
 	if topK <= 0 {
 		topK = 5
+	}
+	if s.lightRAG != nil {
+		results, remoteErr := s.lightRAG.query(ctx, query, topK)
+		if remoteErr == nil && len(results) > 0 {
+			return results, nil
+		}
+		if remoteErr != nil && !s.cfg.FallbackLocal {
+			return nil, remoteErr
+		}
+	}
+	if s.embedder == nil {
+		return nil, fmt.Errorf("local document fallback has no embedder")
 	}
 	queryVec, err := s.embedder.Embed(query)
 	if err != nil {

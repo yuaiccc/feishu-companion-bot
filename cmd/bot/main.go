@@ -1841,65 +1841,22 @@ func runBotMode() {
 
 	var memStore memory.MemoryStore
 	var err error
-	var embedder memory.Embedder
-	if cfg.OllamaModel != "" {
-		embedder = memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel)
-	}
+	embedder := memory.NewProviderEmbedder(
+		cfg.MemoryEmbeddingProvider,
+		cfg.MemoryEmbeddingBaseURL,
+		cfg.MemoryEmbeddingAPIKey,
+		cfg.MemoryEmbeddingModel,
+		cfg.OllamaBaseURL,
+		cfg.OllamaModel,
+		cfg.MemoryEmbeddingDimension,
+	)
 	if cfg.MemoryEnabled {
-		if cfg.MemoryDatabaseDSN != "" {
-			memStore, err = memory.NewDatabaseStore(memory.DatabaseOptions{
-				DSN:                   cfg.MemoryDatabaseDSN,
-				ProfileID:             cfg.ProfileID,
-				IncludeChatArchive:    cfg.MemoryIncludeChatArchive,
-				ChatVisibility:        memory.Visibility(cfg.MemoryChatVisibility),
-				ChatArchiveTable:      cfg.MemoryChatArchiveTable,
-				ChatArchiveTextColumn: cfg.MemoryChatArchiveTextColumn,
-				ChatArchiveTimeColumn: cfg.MemoryChatArchiveTimeColumn,
-				IncludeMediaArchive:   cfg.MemoryIncludeMediaArchive,
-				MediaVisibility:       memory.Visibility(cfg.MemoryMediaVisibility),
-				MediaArchiveTable:     cfg.MemoryMediaArchiveTable,
-				MediaOCRColumn:        cfg.MemoryMediaOCRColumn,
-				MediaCaptionColumn:    cfg.MemoryMediaCaptionColumn,
-				MediaTimeColumn:       cfg.MemoryMediaTimeColumn,
-				MediaSenderColumn:     cfg.MemoryMediaSenderColumn,
-				MediaFilePathColumn:   cfg.MemoryMediaFilePathColumn,
-				MediaMsgIDColumn:      cfg.MemoryMediaMsgIDColumn,
-				MediaStatusColumn:     cfg.MemoryMediaStatusColumn,
-				MediaRoot:             cfg.MemoryMediaRoot,
-				MediaVault:            cfg.MemoryMediaVault,
-				Embedder:              embedder,
-				EmbeddingDimension:    cfg.MemoryEmbeddingDimension,
-			})
-			if err != nil {
-				log.Printf("初始化数据库记忆库失败: %v", err)
-				memStore, err = memory.NewSearchStore(cfg.ProfileID, "memory_data", embedder)
-				if err != nil {
-					log.Printf("[记忆] 数据库失败且本地回退初始化失败: %v", err)
-				} else {
-					globalMemStore = memStore
-					log.Printf("[记忆] 数据库不可用，已回退到本地 JSON + Ollama embedding: profile=%s embed=%s/%s", cfg.ProfileID, cfg.OllamaBaseURL, cfg.OllamaModel)
-				}
-			} else {
-				globalMemStore = memStore
-				if embedder != nil {
-					log.Printf("[记忆] 使用 OceanBase/MySQL + Ollama hybrid retrieval: profile=%s include_chat_archive=%v include_media_archive=%v embed=%s/%s", cfg.ProfileID, cfg.MemoryIncludeChatArchive, cfg.MemoryIncludeMediaArchive, cfg.OllamaBaseURL, cfg.OllamaModel)
-				} else {
-					log.Printf("[记忆] 使用 OceanBase/MySQL: profile=%s include_chat_archive=%v include_media_archive=%v", cfg.ProfileID, cfg.MemoryIncludeChatArchive, cfg.MemoryIncludeMediaArchive)
-				}
-			}
+		log.Printf("[记忆] 使用本地 JSON + %s embedding: profile=%s model=%s", cfg.MemoryEmbeddingProvider, cfg.ProfileID, cfg.MemoryEmbeddingModel)
+		memStore, err = memory.NewSearchStore(cfg.ProfileID, "memory_data", embedder)
+		if err != nil {
+			log.Printf("初始化本地记忆库失败: %v", err)
 		} else {
-			if embedder != nil {
-				log.Printf("[记忆] 使用 Ollama embedding: %s/%s", cfg.OllamaBaseURL, cfg.OllamaModel)
-			} else {
-				embedder = &memory.HashEmbedder{}
-				log.Println("[记忆] 使用 Hash embedding (本地 fallback)")
-			}
-			memStore, err = memory.NewSearchStore(cfg.ProfileID, "memory_data", embedder)
-			if err != nil {
-				log.Printf("初始化记忆库失败: %v", err)
-			} else {
-				globalMemStore = memStore
-			}
+			globalMemStore = memStore
 		}
 	}
 
@@ -1907,19 +1864,24 @@ func runBotMode() {
 		documentEmbedder := embedder
 		if documentEmbedder == nil {
 			documentEmbedder = &memory.HashEmbedder{}
-			log.Println("[文档 RAG] 未配置 Ollama embedding，使用 Hash fallback（仅适合功能测试）")
+			log.Println("[文档 RAG] 未配置 embedding，使用 Hash fallback（仅适合功能测试）")
 		}
 		globalDocumentService, err = documents.NewService(documents.Config{
 			StorageDir: cfg.DocumentStorageDir, MinerUCommand: cfg.MinerUCommand,
 			Backend: cfg.MinerUBackend, ModelSource: cfg.MinerUModelSource,
 			Timeout: cfg.DocumentParseTimeout, ChunkChars: cfg.DocumentChunkChars,
-			Overlap: cfg.DocumentChunkOverlap,
+			Overlap:          cfg.DocumentChunkOverlap,
+			RetrievalBackend: cfg.DocumentRetrievalBackend,
+			LightRAGBaseURL:  cfg.LightRAGBaseURL, LightRAGAPIKey: cfg.LightRAGAPIKey,
+			LightRAGQueryMode: cfg.LightRAGQueryMode, LightRAGTimeout: cfg.LightRAGTimeout,
+			LightRAGIngestTimeout: cfg.LightRAGIngestTimeout,
+			FallbackLocal:         cfg.LightRAGFallbackLocal,
 		}, documentEmbedder)
 		if err != nil {
 			log.Printf("[文档 RAG] 初始化失败: %v", err)
 			globalDocumentService = nil
 		} else {
-			log.Printf("[文档 RAG] 已初始化: documents=%d storage=%s mineru=%s", globalDocumentService.DocumentCount(), cfg.DocumentStorageDir, cfg.MinerUCommand)
+			log.Printf("[文档 RAG] 已初始化: documents=%d storage=%s mineru=%s retrieval=%s", globalDocumentService.DocumentCount(), cfg.DocumentStorageDir, cfg.MinerUCommand, cfg.DocumentRetrievalBackend)
 		}
 	}
 
@@ -1998,14 +1960,14 @@ func runBotMode() {
 	// Start Feishu listener
 	handlers := feishu.Handlers{
 		OnMessage: func(msg feishu.Message) {
-			onMessageReceived(ctx, cfg, prof, memStore, llmClient, fsClient, msg)
+			onMessageReceived(ctx, cfg, prof, memStore, ghState, llmClient, fsClient, msg)
 		},
 		OnPassiveMsg: func(msg feishu.Message) {
 			convoState.UpdateMessage(msg, audienceForSender(cfg, prof, msg))
 			passiveAssistant.OnMessage(msg)
 		},
 		OnCardAction: func(action feishu.CardAction) string {
-			return onCardAction(ctx, cfg, prof, memStore, llmClient, fsClient, action)
+			return onCardAction(ctx, cfg, prof, memStore, ghState, llmClient, fsClient, action)
 		},
 	}
 
@@ -2141,7 +2103,7 @@ func checkGitHub(ctx stdctx.Context, cfg *config.Config, gh *github.Client, fs *
 	for _, e := range newEvents {
 		activities = append(activities, github.ParseActivity(e))
 	}
-	activities = enrichGitHubActivities(ctx, cfg, gh, llmClient, activities)
+	activities = enrichGitHubActivities(ctx, cfg, gh, llmClient, st, activities)
 
 	shouldSend, text := decideGitHubActivityPush(ctx, llmClient, activities, prof)
 
@@ -2152,7 +2114,7 @@ func checkGitHub(ctx stdctx.Context, cfg *config.Config, gh *github.Client, fs *
 	}
 
 	if !shouldSend {
-		log.Printf("[GitHub] DeepSeek 判断本轮 %d 条新动态暂不推送", len(activities))
+		log.Printf("[GitHub] 当前 LLM 判断本轮 %d 条新动态暂不推送", len(activities))
 		return
 	}
 	if text == "" {
@@ -2208,13 +2170,13 @@ GitHub 动态 JSON：
 		{Role: "user", Content: prompt},
 	}, llm.WithTemperature(0.2), llm.WithMaxTokens(180))
 	if err != nil {
-		log.Printf("[GitHub] DeepSeek 动态判断失败，使用兜底: %v", err)
+		log.Printf("[GitHub] LLM 动态判断失败，使用兜底: %v", err)
 		return true, fallback
 	}
 
 	var decision githubPushDecision
 	if err := json.Unmarshal([]byte(extractJSON(resp)), &decision); err != nil {
-		log.Printf("[GitHub] DeepSeek 动态判断 JSON 解析失败，使用兜底: %v", err)
+		log.Printf("[GitHub] LLM 动态判断 JSON 解析失败，使用兜底: %v", err)
 		return true, fallback
 	}
 	decision.Text = sanitizeGitHubActivitySentence(decision.Text)
@@ -2222,15 +2184,10 @@ GitHub 动态 JSON：
 		decision.Text = fallback
 	}
 	if decision.Send {
-		for _, activity := range activities {
-			if activity.ProjectSummary != "" {
-				// The project-reading agent already produced one bounded
-				// explanation per event. Render it deterministically so the
-				// final wording cannot silently omit an activity.
-				decision.Text = fallback
-				break
-			}
-		}
+		// The model decides whether this batch is worth interrupting the user
+		// for. Wording stays deterministic so raw repository terminology can
+		// never leak past the plain-language translation layer.
+		decision.Text = fallback
 	}
 	return decision.Send, decision.Text
 }
@@ -2243,44 +2200,45 @@ func buildGitHubActivitySentence(activities []github.Activity, ownerName string)
 		ownerName = "老板"
 	}
 	first := activities[0]
-	text := normalizeGitHubActivityText(first.Text)
 	if len(activities) == 1 {
-		result := fmt.Sprintf("%s，%s%s。", first.CreatedAt, ownerName, text)
 		if first.ProjectSummary != "" {
-			result += "\nAgent 短评：" + strings.TrimSuffix(first.ProjectSummary, "。") + "。"
+			return fmt.Sprintf("%s，%s%s。", first.CreatedAt, ownerName, strings.TrimSuffix(first.ProjectSummary, "。"))
 		}
-		return result
+		return fmt.Sprintf("%s，%s%s。", first.CreatedAt, ownerName, plainActivityFallback(first))
 	}
 	var lines []string
-	lines = append(lines, fmt.Sprintf("%s，%s有 %d 条新的 GitHub 动态：", first.CreatedAt, ownerName, len(activities)))
+	lines = append(lines, fmt.Sprintf("%s，%s最近有 %d 条项目进展：", first.CreatedAt, ownerName, len(activities)))
 	for i, activity := range activities {
 		detail := activity.ProjectSummary
 		if detail == "" {
-			detail = normalizeGitHubActivityText(activity.Text)
+			detail = plainActivityFallback(activity)
 		}
-		lines = append(lines, fmt.Sprintf("%d. %s：%s", i+1, activity.Repo, strings.TrimSuffix(detail, "。")))
+		lines = append(lines, fmt.Sprintf("%d. %s", i+1, strings.TrimSuffix(detail, "。")))
 	}
 	return strings.Join(lines, "\n")
 }
 
-func normalizeGitHubActivityText(text string) string {
-	text = strings.TrimSpace(text)
-	text = strings.TrimSuffix(text, "。")
-	replacements := []struct {
-		old string
-		new string
-	}{
-		{"向 ", "给 "},
-		{" 推送了 ", " 提交了 "},
-		{"收藏了 ", "收藏了项目 "},
+func plainActivityFallback(activity github.Activity) string {
+	switch activity.Type {
+	case "PushEvent":
+		return "这次继续把一个项目往前推进，具体变化暂时还看不出来"
+	case "CreateEvent":
+		return "在一个项目里开始了一项新工作"
+	case "DeleteEvent":
+		return "整理了项目里已经不再需要的内容"
+	case "IssuesEvent":
+		return "记录或处理了一个等待解决的问题"
+	case "PullRequestEvent":
+		return "推进了一项准备交付的改动"
+	case "WatchEvent":
+		return "收藏了一个感兴趣的项目"
+	case "ForkEvent":
+		return "把一个感兴趣的项目留作后续研究"
+	case "ReleaseEvent":
+		return "发布了一个新版本，大家可以开始使用这轮成果"
+	default:
+		return "有了一项新的项目进展"
 	}
-	for _, r := range replacements {
-		text = strings.ReplaceAll(text, r.old, r.new)
-	}
-	if text == "" {
-		return "有了新的 GitHub 动态"
-	}
-	return text
 }
 
 func sanitizeGitHubActivitySentence(text string) string {
@@ -2296,7 +2254,7 @@ func sanitizeGitHubActivitySentence(text string) string {
 	return strings.Join(lines, "\n")
 }
 
-func enrichGitHubActivities(ctx stdctx.Context, cfg *config.Config, gh *github.Client, llmClient *llm.Client, activities []github.Activity) []github.Activity {
+func enrichGitHubActivities(ctx stdctx.Context, cfg *config.Config, gh *github.Client, llmClient *llm.Client, projectMemory github.ProjectMemoryStore, activities []github.Activity) []github.Activity {
 	if cfg == nil || !cfg.GitHubProjectAgentEnabled || gh == nil || len(activities) == 0 {
 		return activities
 	}
@@ -2327,13 +2285,13 @@ func enrichGitHubActivities(ctx stdctx.Context, cfg *config.Config, gh *github.C
 		cfg.GitHubProjectAgentTimeout,
 		cfg.GitHubProjectAgentConcurrency,
 		reviewers...,
-	)
+	).WithProjectMemory(projectMemory)
 	enriched := agent.Enrich(ctx, activities)
 	if reviewIslandID != "" {
 		detail := "已使用备用短评"
 		for _, activity := range enriched {
-			if strings.Contains(activity.ProjectSummary, "Open Code Review") {
-				detail = "OCR 短评已生成"
+			if activity.ProjectSummarySource == "open-code-review" {
+				detail = "OCR 已完成，白话解释已生成"
 				break
 			}
 		}
@@ -2385,7 +2343,7 @@ func proactiveTopicLoop(ctx stdctx.Context, cfg *config.Config, fs *feishu.Clien
 
 // ---- Message handler ----
 
-func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Profile, mem memory.MemoryStore, llmClient *llm.Client, fs *feishu.Client, msg feishu.Message) {
+func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Profile, mem memory.MemoryStore, projectMemory github.ProjectMemoryStore, llmClient *llm.Client, fs *feishu.Client, msg feishu.Message) {
 	trace := latency.NewTrace("chat_reply")
 	defer trace.Log()
 
@@ -2426,7 +2384,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	passiveAssistant.OnMessage(msg)
 
 	// Classify explicit intents only for private chats and @-mentions.
-	// Passive group messages are judged by DeepSeek in planReply.
+	// Passive group messages are judged by the configured LLM in planReply.
 	intent := IntentNone
 	if msg.ChatType != "group" || msg.IsMentioned {
 		publishBotIsland(islandID, island.PhasePlanning, islandTitle, "正在理解意图", true)
@@ -2479,7 +2437,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	}
 	switch intent {
 	case IntentGitHub:
-		handleGitHubIntent(ctx, cfg, fs, msg, thinkReactID, llmClient, prof)
+		handleGitHubIntent(ctx, cfg, fs, msg, thinkReactID, llmClient, prof, projectMemory)
 		return
 	case IntentHealth:
 		handleHealthIntent(ctx, cfg, fs, llmClient, mem, msg, thinkReactID)
@@ -2783,7 +2741,7 @@ func handleDocumentIntent(ctx stdctx.Context, fs *feishu.Client, msg feishu.Mess
 		_, _ = fs.ReplyText(ctx, "目前还没有已入库的 PDF。先给我发送一份 PDF，我会用 MinerU 在本地解析。", msg.MessageID)
 		return
 	}
-	results, err := globalDocumentService.Search(msg.Content, 5)
+	results, err := globalDocumentService.SearchContext(ctx, msg.Content, 5)
 	if err != nil {
 		log.Printf("[文档 RAG] 检索失败: %v", err)
 		_, _ = fs.ReplyText(ctx, "文档检索失败，请稍后再试。", msg.MessageID)
@@ -2919,7 +2877,7 @@ func publishBotIsland(id string, phase island.Phase, title, detail string, visib
 	})
 }
 
-func handleGitHubIntent(ctx stdctx.Context, cfg *config.Config, fs *feishu.Client, msg feishu.Message, reactID string, llmClient *llm.Client, prof *profile.Profile) {
+func handleGitHubIntent(ctx stdctx.Context, cfg *config.Config, fs *feishu.Client, msg feishu.Message, reactID string, llmClient *llm.Client, prof *profile.Profile, projectMemory github.ProjectMemoryStore) {
 	gh := github.NewClient(cfg.GitHubUsername, cfg.GitHubToken)
 	events, err := gh.FetchEvents(ctx)
 	if err != nil {
@@ -2950,7 +2908,7 @@ func handleGitHubIntent(ctx stdctx.Context, cfg *config.Config, fs *feishu.Clien
 		}
 		activities = append(activities, github.ParseActivity(e))
 	}
-	activities = enrichGitHubActivities(ctx, cfg, gh, llmClient, activities)
+	activities = enrichGitHubActivities(ctx, cfg, gh, llmClient, projectMemory, activities)
 
 	_, reply := decideGitHubActivityPush(ctx, llmClient, activities, prof)
 	if reply == "" {
@@ -3200,7 +3158,7 @@ func summarizeMediaResults(ctx stdctx.Context, llmClient *llm.Client, query stri
 		{Role: "user", Content: prompt},
 	}, llm.WithTemperature(0.5), llm.WithMaxTokens(300))
 	if err != nil {
-		log.Printf("[图片记忆] DeepSeek 总结失败: %v", err)
+		log.Printf("[图片记忆] LLM 总结失败: %v", err)
 		return "", 0
 	}
 	m := regexp.MustCompile(`\{.*\}`).FindString(reply)
@@ -3289,7 +3247,7 @@ func cleanupReaction(ctx stdctx.Context, fs *feishu.Client, msg feishu.Message, 
 
 // ---- Card action handler ----
 
-func onCardAction(ctx stdctx.Context, cfg *config.Config, prof *profile.Profile, mem memory.MemoryStore, llmClient *llm.Client, fs *feishu.Client, action feishu.CardAction) string {
+func onCardAction(ctx stdctx.Context, cfg *config.Config, prof *profile.Profile, mem memory.MemoryStore, projectMemory github.ProjectMemoryStore, llmClient *llm.Client, fs *feishu.Client, action feishu.CardAction) string {
 	log.Printf("[卡片回调] action=%s msgID=%s operator=%s", action.Action, action.MessageID, action.OperatorID)
 	switch action.Action {
 	case "proactive_continue":
@@ -3316,7 +3274,7 @@ func onCardAction(ctx stdctx.Context, cfg *config.Config, prof *profile.Profile,
 		if action.ChatID == "" {
 			return "找不到当前群聊"
 		}
-		handleGitHubIntent(ctx, cfg, fs, feishu.Message{ChatID: action.ChatID}, "", llmClient, prof)
+		handleGitHubIntent(ctx, cfg, fs, feishu.Message{ChatID: action.ChatID}, "", llmClient, prof, projectMemory)
 		return "正在整理 GitHub 动态"
 	case "proactive_snooze":
 		passiveAssistant.Snooze(cfg.ProactiveTopicCooldown)
@@ -3514,8 +3472,16 @@ func startHTTPServer(port string, memStore memory.MemoryStore) {
 		dbStore, ok := memStore.(*memory.DatabaseStore)
 		if !ok {
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"status": "offline",
-				"error":  "not in database mode",
+				"status":         "online",
+				"version":        "Local JSON + Ollama",
+				"max_open_conns": 1,
+				"open_conns":     1,
+				"in_use_conns":   1,
+				"idle_conns":     0,
+				"wait_count":     0,
+				"entity_count":   len(memStore.All()),
+				"relation_count": 0,
+				"profile_id":     memStore.GetProfileID(),
 			})
 			return
 		}

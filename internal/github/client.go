@@ -47,12 +47,13 @@ type Event struct {
 }
 
 type Activity struct {
-	Type           string
-	Repo           string
-	CommitSHA      string
-	CreatedAt      string
-	Text           string
-	ProjectSummary string `json:",omitempty"`
+	Type                 string
+	Repo                 string
+	CommitSHA            string
+	CreatedAt            string
+	Text                 string
+	ProjectSummary       string `json:",omitempty"`
+	ProjectSummarySource string `json:"-"`
 }
 
 type RepositoryContext struct {
@@ -269,7 +270,7 @@ func (c *Client) getBoundedText(ctx context.Context, requestURL string, maxBytes
 // DedupEvents removes duplicate events by ID and PushEvent head_sha.
 func DedupEvents(events []Event) []Event {
 	seen := make(map[string]bool)
-	pushSeen := make(map[string]bool)
+	pushIndex := make(map[string]int)
 	var out []Event
 
 	for _, e := range events {
@@ -278,21 +279,47 @@ func DedupEvents(events []Event) []Event {
 		}
 		seen[e.ID] = true
 
-		if e.Type == "PushEvent" {
-			if commits, ok := e.Payload["commits"].([]interface{}); ok && len(commits) > 0 {
-				if c, ok := commits[0].(map[string]interface{}); ok {
-					if sha, ok := c["sha"].(string); ok {
-						if pushSeen[sha] {
-							continue
-						}
-						pushSeen[sha] = true
-					}
+		if key := pushEventKey(e); key != "" {
+			if index, ok := pushIndex[key]; ok {
+				if pushEventDetailScore(e) > pushEventDetailScore(out[index]) {
+					out[index] = e
 				}
+				continue
 			}
+			pushIndex[key] = len(out)
 		}
 		out = append(out, e)
 	}
 	return out
+}
+
+func pushEventKey(event Event) string {
+	if event.Type != "PushEvent" {
+		return ""
+	}
+	if head, _ := event.Payload["head"].(string); strings.TrimSpace(head) != "" {
+		return head
+	}
+	commits, _ := event.Payload["commits"].([]interface{})
+	if len(commits) == 0 {
+		return ""
+	}
+	first, _ := commits[0].(map[string]interface{})
+	sha, _ := first["sha"].(string)
+	return strings.TrimSpace(sha)
+}
+
+func pushEventDetailScore(event Event) int {
+	commits, _ := event.Payload["commits"].([]interface{})
+	if len(commits) == 0 {
+		return 0
+	}
+	first, _ := commits[0].(map[string]interface{})
+	message, _ := first["message"].(string)
+	if strings.TrimSpace(message) != "" {
+		return 2
+	}
+	return 1
 }
 
 // ParseActivity converts an event to a human-readable activity text.
