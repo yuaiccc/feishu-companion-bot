@@ -11,10 +11,11 @@ import (
 type State struct {
 	mu                   sync.RWMutex
 	path                 string
-	SentEvents           map[string]bool `json:"sent_events"`  // event IDs that have been sent
-	LastSentAt           int64           `json:"last_sent_at"` // unix timestamp
-	LoveNoteSeenBlockIDs map[string]bool `json:"love_note_seen_block_ids,omitempty"`
-	LoveNoteDailyCounts  map[string]int  `json:"love_note_daily_counts,omitempty"`
+	SentEvents           map[string]bool   `json:"sent_events"`  // event IDs that have been sent
+	LastSentAt           int64             `json:"last_sent_at"` // unix timestamp
+	LoveNoteSeenBlockIDs map[string]bool   `json:"love_note_seen_block_ids,omitempty"`
+	LoveNoteDailyCounts  map[string]int    `json:"love_note_daily_counts,omitempty"`
+	ProjectAbstracts     map[string]string `json:"project_abstracts,omitempty"`
 }
 
 func Load(dataDir, profileID string) (*State, error) {
@@ -28,16 +29,18 @@ func Load(dataDir, profileID string) (*State, error) {
 	if data, err := os.ReadFile(path); err == nil {
 		// Use a temporary struct to avoid overwriting path
 		var loaded struct {
-			SentEvents           map[string]bool `json:"sent_events"`
-			LastSentAt           int64           `json:"last_sent_at"`
-			LoveNoteSeenBlockIDs map[string]bool `json:"love_note_seen_block_ids"`
-			LoveNoteDailyCounts  map[string]int  `json:"love_note_daily_counts"`
+			SentEvents           map[string]bool   `json:"sent_events"`
+			LastSentAt           int64             `json:"last_sent_at"`
+			LoveNoteSeenBlockIDs map[string]bool   `json:"love_note_seen_block_ids"`
+			LoveNoteDailyCounts  map[string]int    `json:"love_note_daily_counts"`
+			ProjectAbstracts     map[string]string `json:"project_abstracts"`
 		}
 		if err := json.Unmarshal(data, &loaded); err == nil {
 			s.SentEvents = loaded.SentEvents
 			s.LastSentAt = loaded.LastSentAt
 			s.LoveNoteSeenBlockIDs = loaded.LoveNoteSeenBlockIDs
 			s.LoveNoteDailyCounts = loaded.LoveNoteDailyCounts
+			s.ProjectAbstracts = loaded.ProjectAbstracts
 		}
 	}
 	if s.SentEvents == nil {
@@ -48,6 +51,9 @@ func Load(dataDir, profileID string) (*State, error) {
 	}
 	if s.LoveNoteDailyCounts == nil {
 		s.LoveNoteDailyCounts = make(map[string]int)
+	}
+	if s.ProjectAbstracts == nil {
+		s.ProjectAbstracts = make(map[string]string)
 	}
 	return s, nil
 }
@@ -89,6 +95,23 @@ func (s *State) SaveLoveNote(seen map[string]bool, dateKey string, added int) er
 		s.LoveNoteDailyCounts = make(map[string]int)
 	}
 	s.LoveNoteDailyCounts[dateKey] += added
+	return s.flush()
+}
+
+func (s *State) GetProjectAbstract(repository string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	abstract, ok := s.ProjectAbstracts[repository]
+	return abstract, ok
+}
+
+func (s *State) SaveProjectAbstract(repository, abstract string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ProjectAbstracts == nil {
+		s.ProjectAbstracts = make(map[string]string)
+	}
+	s.ProjectAbstracts[repository] = abstract
 	return s.flush()
 }
 

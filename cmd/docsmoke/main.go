@@ -34,7 +34,12 @@ func main() {
 		StorageDir: cfg.DocumentStorageDir, MinerUCommand: cfg.MinerUCommand,
 		Backend: cfg.MinerUBackend, ModelSource: cfg.MinerUModelSource,
 		Timeout: cfg.DocumentParseTimeout, ChunkChars: cfg.DocumentChunkChars,
-		Overlap: cfg.DocumentChunkOverlap,
+		Overlap:          cfg.DocumentChunkOverlap,
+		RetrievalBackend: cfg.DocumentRetrievalBackend,
+		LightRAGBaseURL:  cfg.LightRAGBaseURL, LightRAGAPIKey: cfg.LightRAGAPIKey,
+		LightRAGQueryMode: cfg.LightRAGQueryMode, LightRAGTimeout: cfg.LightRAGTimeout,
+		LightRAGIngestTimeout: cfg.LightRAGIngestTimeout,
+		FallbackLocal:         cfg.LightRAGFallbackLocal,
 	}, memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

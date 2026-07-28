@@ -124,3 +124,22 @@ printf '%s\n' '{"status":"success","summary":{"files_reviewed":1,"comments":1},"
 		t.Fatalf("unexpected summary: %q", summary)
 	}
 }
+
+func TestOpenCodeReviewEnvironmentIncludesCommandDirectory(t *testing.T) {
+	command := filepath.Join(t.TempDir(), "bin", "ocr")
+	env := openCodeReviewEnvironment(command)
+	var pathValue string
+	for _, value := range env {
+		if strings.HasPrefix(value, "PATH=") {
+			pathValue = strings.TrimPrefix(value, "PATH=")
+			break
+		}
+	}
+	if pathValue == "" {
+		t.Fatal("PATH was not set")
+	}
+	first := strings.Split(pathValue, string(os.PathListSeparator))[0]
+	if first != filepath.Dir(command) {
+		t.Fatalf("PATH starts with %q, want %q", first, filepath.Dir(command))
+	}
+}

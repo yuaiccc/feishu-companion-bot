@@ -106,9 +106,14 @@ type ChatRequest struct {
 	Messages    []Message        `json:"messages"`
 	Temperature float64          `json:"temperature,omitempty"`
 	MaxTokens   int              `json:"max_tokens,omitempty"`
+	Thinking    *ThinkingConfig  `json:"thinking,omitempty"`
 	Stream      bool             `json:"stream,omitempty"`
 	Tools       []ToolDefinition `json:"tools,omitempty"`
 	ToolChoice  interface{}      `json:"tool_choice,omitempty"`
+}
+
+type ThinkingConfig struct {
+	Type string `json:"type"`
 }
 
 type ChatResponse struct {
@@ -285,6 +290,12 @@ func WithTemperature(t float64) Option {
 
 func WithMaxTokens(m int) Option {
 	return func(r *ChatRequest) { r.MaxTokens = m }
+}
+
+func WithThinkingDisabled() Option {
+	return func(r *ChatRequest) {
+		r.Thinking = &ThinkingConfig{Type: "disabled"}
+	}
 }
 
 func WithJSONResponse() Option {

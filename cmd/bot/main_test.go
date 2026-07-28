@@ -994,19 +994,37 @@ func TestBuildGitHubActivitySentenceIncludesEveryProjectSummary(t *testing.T) {
 		{
 			Repo: "owner/one", CreatedAt: "07-27 23:10",
 			Text:           "向 owner/one 推送了 1 个提交",
-			ProjectSummary: "这是文档检索机器人；这次新增 PDF 解析",
+			ProjectSummary: "这次让资料里的内容更容易被找到，查找答案时会更省事。",
 		},
 		{
 			Repo: "owner/two", CreatedAt: "07-27 23:09",
 			Text:           "收藏了 owner/two",
-			ProjectSummary: "这是向量数据库；本次动态是收藏项目",
+			ProjectSummary: "这次继续完善资料整理方式，让人更容易找到想看的内容。",
 		},
 	}
 	got := buildGitHubActivitySentence(activities, "三哥")
-	for _, expected := range []string{"owner/one", "PDF 解析", "owner/two", "向量数据库"} {
+	for _, expected := range []string{"资料里的内容更容易被找到", "更容易找到想看的内容"} {
 		if !strings.Contains(got, expected) {
 			t.Fatalf("summary missing %q: %s", expected, got)
 		}
+	}
+	for _, forbidden := range []string{"owner/one", "owner/two", "GitHub", "提交", "Agent 短评"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("technical detail leaked %q: %s", forbidden, got)
+		}
+	}
+}
+
+func TestBuildGitHubActivitySentenceUsesPlainSingleSummary(t *testing.T) {
+	got := buildGitHubActivitySentence([]github.Activity{{
+		Type:           "PushEvent",
+		Repo:           "owner/repo",
+		CreatedAt:      "07-28 09:30",
+		Text:           "向 owner/repo 推送了 1 个提交：refactor API",
+		ProjectSummary: "这次让群里的近况更容易读懂，不熟悉技术的人也能明白。",
+	}}, "三哥")
+	if got != "07-28 09:30，三哥这次让群里的近况更容易读懂，不熟悉技术的人也能明白。" {
+		t.Fatalf("unexpected sentence: %q", got)
 	}
 }
 

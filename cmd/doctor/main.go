@@ -4,9 +4,9 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"runtime"
-	"strings"
 	"time"
 
 	"feishu-companion-bot/internal/config"
@@ -37,37 +37,36 @@ func main() {
 
 	started := time.Now()
 	vec, embedErr := memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel).Embed("飞书陪伴机器人健康检查")
-	checks = append(checks, check{name: "Ollama embedding", critical: cfg.MemoryDatabaseDSN != "", err: embedErr, detail: fmt.Sprintf("model=%s dim=%d latency=%s", cfg.OllamaModel, len(vec), time.Since(started).Round(time.Millisecond))})
+	checks = append(checks, check{name: "Ollama embedding", critical: cfg.MemoryEnabled, err: embedErr, detail: fmt.Sprintf("model=%s dim=%d latency=%s", cfg.OllamaModel, len(vec), time.Since(started).Round(time.Millisecond))})
 
-	if cfg.MemoryDatabaseDSN != "" {
-		store, err := memory.NewDatabaseStore(memory.DatabaseOptions{
-			DSN: cfg.MemoryDatabaseDSN, ProfileID: cfg.ProfileID,
-			IncludeChatArchive: cfg.MemoryIncludeChatArchive, ChatVisibility: memory.Visibility(cfg.MemoryChatVisibility),
-			ChatArchiveTable: cfg.MemoryChatArchiveTable, ChatArchiveTextColumn: cfg.MemoryChatArchiveTextColumn, ChatArchiveTimeColumn: cfg.MemoryChatArchiveTimeColumn,
-			IncludeMediaArchive: cfg.MemoryIncludeMediaArchive, MediaVisibility: memory.Visibility(cfg.MemoryMediaVisibility),
-			MediaArchiveTable: cfg.MemoryMediaArchiveTable, MediaOCRColumn: cfg.MemoryMediaOCRColumn, MediaCaptionColumn: cfg.MemoryMediaCaptionColumn,
-			MediaTimeColumn: cfg.MemoryMediaTimeColumn, MediaSenderColumn: cfg.MemoryMediaSenderColumn, MediaFilePathColumn: cfg.MemoryMediaFilePathColumn,
-			MediaMsgIDColumn: cfg.MemoryMediaMsgIDColumn, MediaStatusColumn: cfg.MemoryMediaStatusColumn,
-			MediaRoot: cfg.MemoryMediaRoot, MediaVault: cfg.MemoryMediaVault,
-			Embedder: memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel), EmbeddingDimension: cfg.MemoryEmbeddingDimension,
-		})
-		detail := ""
-		if err == nil {
-			d := store.Diagnostics()
-			parts := make([]string, 0, len(d.Tables))
-			for _, table := range d.Tables {
-				if table.Exists {
-					parts = append(parts, fmt.Sprintf("%s=%d/%d", table.Table, table.EmbeddedRows, table.Rows))
+	store, localErr := memory.NewSearchStore(cfg.ProfileID, "memory_data", memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel))
+	localDetail := "profile=" + cfg.ProfileID
+	if localErr == nil {
+		localDetail = fmt.Sprintf("profile=%s items=%d", cfg.ProfileID, len(store.All()))
+	}
+	checks = append(checks, check{name: "本地 JSON 记忆", critical: cfg.MemoryEnabled, err: localErr, detail: localDetail})
+
+	if cfg.DocumentRAGEnabled && cfg.DocumentRetrievalBackend == "lightrag" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, cfg.LightRAGBaseURL+"/health", nil)
+		if reqErr == nil && cfg.LightRAGAPIKey != "" {
+			req.Header.Set("X-API-Key", cfg.LightRAGAPIKey)
+		}
+		var healthErr error
+		if reqErr != nil {
+			healthErr = reqErr
+		} else {
+			response, err := http.DefaultClient.Do(req)
+			healthErr = err
+			if err == nil {
+				_ = response.Body.Close()
+				if response.StatusCode < 200 || response.StatusCode >= 300 {
+					healthErr = fmt.Errorf("HTTP %d", response.StatusCode)
 				}
 			}
-			detail = strings.Join(parts, " ")
-			if closeErr := store.Close(); closeErr != nil && err == nil {
-				err = closeErr
-			}
 		}
-		checks = append(checks, check{name: "OceanBase 记忆库", critical: true, err: err, detail: detail})
-	} else {
-		checks = append(checks, check{name: "OceanBase 记忆库", err: fmt.Errorf("MEMORY_DATABASE_DSN 未配置，将使用 JSON")})
+		cancel()
+		checks = append(checks, check{name: "LightRAG REST", critical: !cfg.LightRAGFallbackLocal, err: healthErr, detail: cfg.LightRAGBaseURL})
 	}
 
 	if *online {

@@ -103,15 +103,23 @@ type Config struct {
 	ProactiveTopicQuietPeriod    time.Duration
 
 	// Local document RAG (MinerU)
-	DocumentRAGEnabled   bool
-	MinerUCommand        string
-	MinerUBackend        string
-	MinerUModelSource    string
-	DocumentStorageDir   string
-	DocumentMaxBytes     int64
-	DocumentParseTimeout time.Duration
-	DocumentChunkChars   int
-	DocumentChunkOverlap int
+	DocumentRAGEnabled       bool
+	MinerUCommand            string
+	MinerUBackend            string
+	MinerUModelSource        string
+	DocumentStorageDir       string
+	DocumentMaxBytes         int64
+	DocumentParseTimeout     time.Duration
+	DocumentChunkChars       int
+	DocumentChunkOverlap     int
+	DocumentRetrievalBackend string
+	LightRAGBaseURL          string
+	LightRAGAPIKey           string
+	LightRAGAPIKeyFile       string
+	LightRAGQueryMode        string
+	LightRAGTimeout          time.Duration
+	LightRAGIngestTimeout    time.Duration
+	LightRAGFallbackLocal    bool
 
 	// External search
 	ExternalSearchEnabled    bool
@@ -146,6 +154,11 @@ func Load() *Config {
 	llmBaseURL = getEnv("LLM_BASE_URL", getEnv("DEEPSEEK_BASE_URL", llmBaseURL))
 	llmModel = getEnv("LLM_MODEL", getEnv("DEEPSEEK_MODEL", getEnv("ANTHROPIC_MODEL", llmModel)))
 	llmAPIKey := getEnv("LLM_API_KEY", llmProviderAPIKey(llmProvider, llmProtocol))
+	lightRAGKeyFile := getEnv("LIGHTRAG_API_KEY_FILE", ".lightrag-api-key")
+	documentBackendDefault := "local"
+	if _, err := os.Stat(lightRAGKeyFile); err == nil {
+		documentBackendDefault = "lightrag"
+	}
 	c := &Config{
 		FeishuAppID:        getEnv("FEISHU_APP_ID", ""),
 		FeishuAppSecret:    getEnv("FEISHU_APP_SECRET", ""),
@@ -225,15 +238,23 @@ func Load() *Config {
 		ProactiveTopicCooldown:      getEnvDurationUnit("PROACTIVE_TOPIC_COOLDOWN_HOURS", 24*time.Hour, time.Hour),
 		ProactiveTopicQuietPeriod:   getEnvDurationUnit("PROACTIVE_TOPIC_QUIET_PERIOD_MINUTES", 30*time.Minute, time.Minute),
 
-		DocumentRAGEnabled:   getEnvBool("DOCUMENT_RAG_ENABLED", true),
-		MinerUCommand:        getEnv("MINERU_COMMAND", filepath.Join(".venv-mineru", "bin", "mineru")),
-		MinerUBackend:        getEnv("MINERU_BACKEND", "pipeline"),
-		MinerUModelSource:    getEnv("MINERU_MODEL_SOURCE", "modelscope"),
-		DocumentStorageDir:   getEnv("DOCUMENT_STORAGE_DIR", filepath.Join("memory_data", getEnv("PROFILE_ID", "default"), "documents")),
-		DocumentMaxBytes:     int64(getEnvInt("DOCUMENT_MAX_MB", 25)) * 1024 * 1024,
-		DocumentParseTimeout: getEnvDurationUnit("DOCUMENT_PARSE_TIMEOUT_MINUTES", 15*time.Minute, time.Minute),
-		DocumentChunkChars:   getEnvInt("DOCUMENT_CHUNK_CHARS", 1200),
-		DocumentChunkOverlap: getEnvInt("DOCUMENT_CHUNK_OVERLAP", 150),
+		DocumentRAGEnabled:       getEnvBool("DOCUMENT_RAG_ENABLED", true),
+		MinerUCommand:            getEnv("MINERU_COMMAND", filepath.Join(".venv-mineru", "bin", "mineru")),
+		MinerUBackend:            getEnv("MINERU_BACKEND", "pipeline"),
+		MinerUModelSource:        getEnv("MINERU_MODEL_SOURCE", "modelscope"),
+		DocumentStorageDir:       getEnv("DOCUMENT_STORAGE_DIR", filepath.Join("memory_data", getEnv("PROFILE_ID", "default"), "documents")),
+		DocumentMaxBytes:         int64(getEnvInt("DOCUMENT_MAX_MB", 25)) * 1024 * 1024,
+		DocumentParseTimeout:     getEnvDurationUnit("DOCUMENT_PARSE_TIMEOUT_MINUTES", 15*time.Minute, time.Minute),
+		DocumentChunkChars:       getEnvInt("DOCUMENT_CHUNK_CHARS", 1200),
+		DocumentChunkOverlap:     getEnvInt("DOCUMENT_CHUNK_OVERLAP", 150),
+		DocumentRetrievalBackend: strings.ToLower(getEnv("DOCUMENT_RAG_BACKEND", documentBackendDefault)),
+		LightRAGBaseURL:          getEnv("LIGHTRAG_BASE_URL", "http://127.0.0.1:9621"),
+		LightRAGAPIKey:           getEnv("LIGHTRAG_API_KEY", readSecretFile(lightRAGKeyFile)),
+		LightRAGAPIKeyFile:       lightRAGKeyFile,
+		LightRAGQueryMode:        getEnv("LIGHTRAG_QUERY_MODE", "mix"),
+		LightRAGTimeout:          getEnvDurationUnit("LIGHTRAG_TIMEOUT_SECONDS", 300*time.Second, time.Second),
+		LightRAGIngestTimeout:    getEnvDurationUnit("LIGHTRAG_INGEST_TIMEOUT_MINUTES", 15*time.Minute, time.Minute),
+		LightRAGFallbackLocal:    getEnvBool("LIGHTRAG_FALLBACK_LOCAL", true),
 
 		ExternalSearchEnabled:    getEnvBool("EXTERNAL_SEARCH_ENABLED", false),
 		ExternalSearchBackend:    getEnv("EXTERNAL_SEARCH_BACKEND", "deerflow"),
@@ -261,6 +282,18 @@ func Load() *Config {
 	}
 
 	return c
+}
+
+func readSecretFile(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 func llmProviderDefaults(provider string) (protocol, baseURL, model string) {
