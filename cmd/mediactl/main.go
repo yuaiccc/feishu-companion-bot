@@ -21,10 +21,11 @@ func main() {
 	if cfg.MemoryDatabaseDSN == "" {
 		log.Fatal("需要配置 MEMORY_DATABASE_DSN")
 	}
-	var embedder memory.Embedder
-	if cfg.OllamaModel != "" {
-		embedder = memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel)
-	}
+	embedder := memory.NewProviderEmbedder(
+		cfg.MemoryEmbeddingProvider, cfg.MemoryEmbeddingBaseURL,
+		cfg.MemoryEmbeddingAPIKey, cfg.MemoryEmbeddingModel,
+		cfg.OllamaBaseURL, cfg.OllamaModel, cfg.MemoryEmbeddingDimension,
+	)
 	store, err := memory.NewDatabaseStore(memory.DatabaseOptions{
 		DSN: cfg.MemoryDatabaseDSN, ProfileID: cfg.ProfileID,
 		IncludeMediaArchive: cfg.MemoryIncludeMediaArchive,

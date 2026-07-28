@@ -159,13 +159,20 @@ func TestChatRequest(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer test-key" {
 			t.Errorf("missing or wrong Authorization header")
 		}
+		var request ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if request.Thinking == nil || request.Thinking.Type != "disabled" {
+			t.Fatalf("thinking = %#v, want disabled", request.Thinking)
+		}
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"hello back"}}]}`))
 	}))
 	defer server.Close()
 
 	client := NewClient("test-key", server.URL, "test-model")
 	msgs := []Message{{Role: "user", Content: "hello"}}
-	reply, err := client.Chat(context.Background(), msgs)
+	reply, err := client.Chat(context.Background(), msgs, WithThinkingDisabled())
 	if err != nil {
 		t.Fatalf("Chat: %v", err)
 	}

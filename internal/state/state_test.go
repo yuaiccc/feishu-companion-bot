@@ -7,7 +7,7 @@ import (
 // newStateForTest builds an in-memory state with no flush path, so MarkSent
 // exercises only the map logic without touching disk.
 func newStateForTest() *State {
-	return &State{SentEvents: make(map[string]bool)}
+	return &State{SentEvents: make(map[string]bool), ProjectAbstracts: make(map[string]string)}
 }
 
 func TestMarkSentAndHasSent(t *testing.T) {
@@ -103,5 +103,26 @@ func TestLoadDifferentProfilesIsolated(t *testing.T) {
 	s2, _ := Load(dir, "profileB")
 	if s2.HasSent("shared") {
 		t.Fatal("不同 profile 的 state 应隔离，shared 不应在 profileB 出现")
+	}
+}
+
+func TestProjectAbstractPersistsAcrossLoads(t *testing.T) {
+	dir := t.TempDir()
+	first, err := Load(dir, "profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	abstract := "这是一个帮助朋友了解彼此工作近况的飞书陪伴机器人。"
+	if err := first.SaveProjectAbstract("owner/repo", abstract); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := Load(dir, "profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := second.GetProjectAbstract("owner/repo")
+	if !ok || got != abstract {
+		t.Fatalf("project abstract = %q, %v; want %q, true", got, ok, abstract)
 	}
 }

@@ -1,6 +1,7 @@
 package github
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -15,6 +16,32 @@ func TestDedupEvents(t *testing.T) {
 	deduped := DedupEvents(events)
 	if len(deduped) != 2 {
 		t.Errorf("deduped %d events, want 2", len(deduped))
+	}
+}
+
+func TestDedupEventsPrefersPushWithCommitMessage(t *testing.T) {
+	events := []Event{
+		{
+			ID: "public", Type: "PushEvent",
+			Payload: map[string]interface{}{"head": "abc", "commits": []interface{}{}},
+		},
+		{
+			ID: "private", Type: "PushEvent",
+			Payload: map[string]interface{}{
+				"head": "abc",
+				"commits": []interface{}{
+					map[string]interface{}{"sha": "abc", "message": "让近况更容易读懂"},
+				},
+			},
+		},
+	}
+	deduped := DedupEvents(events)
+	if len(deduped) != 1 {
+		t.Fatalf("deduped %d events, want 1", len(deduped))
+	}
+	activity := ParseActivity(deduped[0])
+	if !strings.Contains(activity.Text, "让近况更容易读懂") {
+		t.Fatalf("richer push detail was not retained: %q", activity.Text)
 	}
 }
 

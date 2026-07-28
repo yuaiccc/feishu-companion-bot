@@ -97,6 +97,7 @@ func (r *OpenCodeReviewer) Review(parent context.Context, _ RepositoryContext, a
 		"--concurrency", "2",
 	)
 	cmd.Dir = repoDir
+	cmd.Env = openCodeReviewEnvironment(r.command)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -109,6 +110,37 @@ func (r *OpenCodeReviewer) Review(parent context.Context, _ RepositoryContext, a
 		return "", err
 	}
 	return buildOpenCodeReviewSummary(activity, result), nil
+}
+
+func openCodeReviewEnvironment(command string) []string {
+	pathEntries := []string{filepath.Dir(command)}
+	if home, err := os.UserHomeDir(); err == nil {
+		pathEntries = append(pathEntries,
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, ".hermes", "node", "bin"),
+		)
+	}
+	pathEntries = append(pathEntries, "/opt/homebrew/bin", "/usr/local/bin", os.Getenv("PATH"))
+
+	seen := make(map[string]bool)
+	var unique []string
+	for _, entry := range pathEntries {
+		for _, part := range filepath.SplitList(entry) {
+			part = strings.TrimSpace(part)
+			if part != "" && !seen[part] {
+				seen[part] = true
+				unique = append(unique, part)
+			}
+		}
+	}
+	env := append([]string(nil), os.Environ()...)
+	for i := range env {
+		if strings.HasPrefix(env[i], "PATH=") {
+			env[i] = "PATH=" + strings.Join(unique, string(os.PathListSeparator))
+			return env
+		}
+	}
+	return append(env, "PATH="+strings.Join(unique, string(os.PathListSeparator)))
 }
 
 type openCodeReviewComment struct {

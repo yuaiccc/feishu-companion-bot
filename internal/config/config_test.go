@@ -93,6 +93,15 @@ func TestLLMProviderDefaults(t *testing.T) {
 	}
 }
 
+func TestAgentPlanDefaultsToArkEmbedding(t *testing.T) {
+	if got := defaultEmbeddingProvider("https://ark.cn-beijing.volces.com/api/plan/v3"); got != "ark" {
+		t.Fatalf("embedding provider = %q, want ark", got)
+	}
+	if got := defaultEmbeddingProvider("https://api.openai.com/v1"); got != "ollama" {
+		t.Fatalf("embedding provider = %q, want ollama", got)
+	}
+}
+
 func TestLLMProviderAPIKeyPrefersMatchingProvider(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "anthropic-key")
 	t.Setenv("OPENAI_API_KEY", "openai-key")
