@@ -65,11 +65,6 @@ func newLightRAGClient(baseURL, apiKey, queryMode string, timeout time.Duration)
 	}, nil
 }
 
-func (c *lightRAGClient) health(ctx context.Context) error {
-	var response map[string]any
-	return c.doJSON(ctx, http.MethodGet, "/health", nil, &response)
-}
-
 func (c *lightRAGClient) insertText(ctx context.Context, text, fileSource string) (string, error) {
 	request := map[string]any{
 		"text":        text,
@@ -203,7 +198,9 @@ func (c *lightRAGClient) doJSON(ctx context.Context, method, path string, body a
 	if err != nil {
 		return fmt.Errorf("LightRAG request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxLightRAGResponseBytes))
 	if err != nil {
 		return fmt.Errorf("read LightRAG response: %w", err)
