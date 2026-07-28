@@ -1841,17 +1841,17 @@ func runBotMode() {
 
 	var memStore memory.MemoryStore
 	var err error
-	var embedder memory.Embedder
-	if cfg.OllamaModel != "" {
-		embedder = memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel)
-	}
+	embedder := memory.NewProviderEmbedder(
+		cfg.MemoryEmbeddingProvider,
+		cfg.MemoryEmbeddingBaseURL,
+		cfg.MemoryEmbeddingAPIKey,
+		cfg.MemoryEmbeddingModel,
+		cfg.OllamaBaseURL,
+		cfg.OllamaModel,
+		cfg.MemoryEmbeddingDimension,
+	)
 	if cfg.MemoryEnabled {
-		if embedder != nil {
-			log.Printf("[记忆] 使用本地 JSON + Ollama embedding: profile=%s embed=%s/%s", cfg.ProfileID, cfg.OllamaBaseURL, cfg.OllamaModel)
-		} else {
-			embedder = &memory.HashEmbedder{}
-			log.Println("[记忆] 使用本地 JSON + Hash embedding（功能降级）")
-		}
+		log.Printf("[记忆] 使用本地 JSON + %s embedding: profile=%s model=%s", cfg.MemoryEmbeddingProvider, cfg.ProfileID, cfg.MemoryEmbeddingModel)
 		memStore, err = memory.NewSearchStore(cfg.ProfileID, "memory_data", embedder)
 		if err != nil {
 			log.Printf("初始化本地记忆库失败: %v", err)
@@ -1864,7 +1864,7 @@ func runBotMode() {
 		documentEmbedder := embedder
 		if documentEmbedder == nil {
 			documentEmbedder = &memory.HashEmbedder{}
-			log.Println("[文档 RAG] 未配置 Ollama embedding，使用 Hash fallback（仅适合功能测试）")
+			log.Println("[文档 RAG] 未配置 embedding，使用 Hash fallback（仅适合功能测试）")
 		}
 		globalDocumentService, err = documents.NewService(documents.Config{
 			StorageDir: cfg.DocumentStorageDir, MinerUCommand: cfg.MinerUCommand,
@@ -2114,7 +2114,7 @@ func checkGitHub(ctx stdctx.Context, cfg *config.Config, gh *github.Client, fs *
 	}
 
 	if !shouldSend {
-		log.Printf("[GitHub] DeepSeek 判断本轮 %d 条新动态暂不推送", len(activities))
+		log.Printf("[GitHub] 当前 LLM 判断本轮 %d 条新动态暂不推送", len(activities))
 		return
 	}
 	if text == "" {
@@ -2170,13 +2170,13 @@ GitHub 动态 JSON：
 		{Role: "user", Content: prompt},
 	}, llm.WithTemperature(0.2), llm.WithMaxTokens(180))
 	if err != nil {
-		log.Printf("[GitHub] DeepSeek 动态判断失败，使用兜底: %v", err)
+		log.Printf("[GitHub] LLM 动态判断失败，使用兜底: %v", err)
 		return true, fallback
 	}
 
 	var decision githubPushDecision
 	if err := json.Unmarshal([]byte(extractJSON(resp)), &decision); err != nil {
-		log.Printf("[GitHub] DeepSeek 动态判断 JSON 解析失败，使用兜底: %v", err)
+		log.Printf("[GitHub] LLM 动态判断 JSON 解析失败，使用兜底: %v", err)
 		return true, fallback
 	}
 	decision.Text = sanitizeGitHubActivitySentence(decision.Text)
@@ -2384,7 +2384,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	passiveAssistant.OnMessage(msg)
 
 	// Classify explicit intents only for private chats and @-mentions.
-	// Passive group messages are judged by DeepSeek in planReply.
+	// Passive group messages are judged by the configured LLM in planReply.
 	intent := IntentNone
 	if msg.ChatType != "group" || msg.IsMentioned {
 		publishBotIsland(islandID, island.PhasePlanning, islandTitle, "正在理解意图", true)
@@ -3158,7 +3158,7 @@ func summarizeMediaResults(ctx stdctx.Context, llmClient *llm.Client, query stri
 		{Role: "user", Content: prompt},
 	}, llm.WithTemperature(0.5), llm.WithMaxTokens(300))
 	if err != nil {
-		log.Printf("[图片记忆] DeepSeek 总结失败: %v", err)
+		log.Printf("[图片记忆] LLM 总结失败: %v", err)
 		return "", 0
 	}
 	m := regexp.MustCompile(`\{.*\}`).FindString(reply)

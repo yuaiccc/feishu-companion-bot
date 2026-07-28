@@ -27,7 +27,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	embedder := memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel)
+	embedder := memory.NewProviderEmbedder(
+		cfg.MemoryEmbeddingProvider, cfg.MemoryEmbeddingBaseURL,
+		cfg.MemoryEmbeddingAPIKey, cfg.MemoryEmbeddingModel,
+		cfg.OllamaBaseURL, cfg.OllamaModel, cfg.MemoryEmbeddingDimension,
+	)
 	store, err := memory.NewDatabaseStore(memory.DatabaseOptions{
 		DSN: cfg.MemoryDatabaseDSN, ProfileID: cfg.ProfileID,
 		IncludeChatArchive: cfg.MemoryIncludeChatArchive, ChatVisibility: memory.Visibility(cfg.MemoryChatVisibility),

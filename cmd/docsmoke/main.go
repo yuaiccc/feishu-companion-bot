@@ -40,7 +40,11 @@ func main() {
 		LightRAGQueryMode: cfg.LightRAGQueryMode, LightRAGTimeout: cfg.LightRAGTimeout,
 		LightRAGIngestTimeout: cfg.LightRAGIngestTimeout,
 		FallbackLocal:         cfg.LightRAGFallbackLocal,
-	}, memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel))
+	}, memory.NewProviderEmbedder(
+		cfg.MemoryEmbeddingProvider, cfg.MemoryEmbeddingBaseURL,
+		cfg.MemoryEmbeddingAPIKey, cfg.MemoryEmbeddingModel,
+		cfg.OllamaBaseURL, cfg.OllamaModel, cfg.MemoryEmbeddingDimension,
+	))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

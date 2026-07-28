@@ -35,11 +35,16 @@ func main() {
 	engine := localocr.NewAppleVision(cfg.AppleVisionOCRPath, cfg.LocalOCRTimeout)
 	checks = append(checks, check{name: "Apple Vision OCR", err: engine.Available(), detail: cfg.AppleVisionOCRPath})
 
+	embedder := memory.NewProviderEmbedder(
+		cfg.MemoryEmbeddingProvider, cfg.MemoryEmbeddingBaseURL,
+		cfg.MemoryEmbeddingAPIKey, cfg.MemoryEmbeddingModel,
+		cfg.OllamaBaseURL, cfg.OllamaModel, cfg.MemoryEmbeddingDimension,
+	)
 	started := time.Now()
-	vec, embedErr := memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel).Embed("飞书陪伴机器人健康检查")
-	checks = append(checks, check{name: "Ollama embedding", critical: cfg.MemoryEnabled, err: embedErr, detail: fmt.Sprintf("model=%s dim=%d latency=%s", cfg.OllamaModel, len(vec), time.Since(started).Round(time.Millisecond))})
+	vec, embedErr := embedder.Embed("飞书陪伴机器人健康检查")
+	checks = append(checks, check{name: "Embedding", critical: cfg.MemoryEnabled, err: embedErr, detail: fmt.Sprintf("provider=%s model=%s dim=%d latency=%s", cfg.MemoryEmbeddingProvider, cfg.MemoryEmbeddingModel, len(vec), time.Since(started).Round(time.Millisecond))})
 
-	store, localErr := memory.NewSearchStore(cfg.ProfileID, "memory_data", memory.NewOllamaEmbedder(cfg.OllamaBaseURL, cfg.OllamaModel))
+	store, localErr := memory.NewSearchStore(cfg.ProfileID, "memory_data", embedder)
 	localDetail := "profile=" + cfg.ProfileID
 	if localErr == nil {
 		localDetail = fmt.Sprintf("profile=%s items=%d", cfg.ProfileID, len(store.All()))

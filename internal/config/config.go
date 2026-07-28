@@ -33,6 +33,13 @@ type Config struct {
 	OllamaModel       string
 	OllamaVisionModel string
 
+	// Text embeddings. Agent Plan uses the multimodal embeddings endpoint even
+	// when the input contains text only.
+	MemoryEmbeddingProvider string
+	MemoryEmbeddingBaseURL  string
+	MemoryEmbeddingAPIKey   string
+	MemoryEmbeddingModel    string
+
 	// Image understanding
 	FeishuOCREnabled   bool
 	FeishuOCRCooldown  time.Duration
@@ -174,9 +181,16 @@ func Load() *Config {
 		DeepSeekBaseURL: llmBaseURL,
 		DeepSeekModel:   llmModel,
 
-		OllamaBaseURL:          getEnv("OLLAMA_BASE_URL", getEnv("MEMORY_OLLAMA_BASE_URL", "http://localhost:11434")),
-		OllamaModel:            getEnv("OLLAMA_MODEL", getEnv("MEMORY_OLLAMA_EMBED_MODEL", "qwen3-embedding:0.6b")),
-		OllamaVisionModel:      getEnv("OLLAMA_VISION_MODEL", "qwen2.5vl:3b"),
+		OllamaBaseURL:     getEnv("OLLAMA_BASE_URL", getEnv("MEMORY_OLLAMA_BASE_URL", "http://localhost:11434")),
+		OllamaModel:       getEnv("OLLAMA_MODEL", getEnv("MEMORY_OLLAMA_EMBED_MODEL", "qwen3-embedding:0.6b")),
+		OllamaVisionModel: getEnv("OLLAMA_VISION_MODEL", "qwen2.5vl:3b"),
+		MemoryEmbeddingProvider: strings.ToLower(getEnv(
+			"MEMORY_EMBEDDING_PROVIDER",
+			defaultEmbeddingProvider(llmBaseURL),
+		)),
+		MemoryEmbeddingBaseURL: getEnv("MEMORY_EMBEDDING_BASE_URL", llmBaseURL),
+		MemoryEmbeddingAPIKey:  getEnv("MEMORY_EMBEDDING_API_KEY", llmAPIKey),
+		MemoryEmbeddingModel:   getEnv("MEMORY_EMBEDDING_MODEL", "doubao-embedding-vision-251215"),
 		FeishuOCREnabled:       getEnvBool("FEISHU_OCR_ENABLED", true),
 		FeishuOCRCooldown:      getEnvDuration("FEISHU_OCR_COOLDOWN_SECONDS", 5*time.Minute),
 		LocalOCREnabled:        getEnvBool("LOCAL_OCR_ENABLED", true),
@@ -282,6 +296,13 @@ func Load() *Config {
 	}
 
 	return c
+}
+
+func defaultEmbeddingProvider(llmBaseURL string) string {
+	if strings.Contains(strings.ToLower(llmBaseURL), "/api/plan/v3") {
+		return "ark"
+	}
+	return "ollama"
 }
 
 func readSecretFile(path string) string {

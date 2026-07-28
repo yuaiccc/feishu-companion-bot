@@ -17,6 +17,20 @@ type Embedder interface {
 	Embed(text string) ([]float32, error)
 }
 
+// NewProviderEmbedder creates the configured embedding backend. Ark uses the
+// Agent Plan multimodal endpoint for text embeddings; Ollama remains available
+// for deployments that intentionally keep embeddings local.
+func NewProviderEmbedder(provider, baseURL, apiKey, model, ollamaBaseURL, ollamaModel string, dimension int) Embedder {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "ark", "volcengine", "agent-plan", "ark-agent-plan":
+		return NewArkEmbedder(baseURL, apiKey, model, dimension)
+	case "ollama":
+		return NewOllamaEmbedder(ollamaBaseURL, ollamaModel)
+	default:
+		return &HashEmbedder{}
+	}
+}
+
 // HashEmbedder is a local fallback that produces deterministic
 // "fake" embeddings from content hash. Privacy-safe since no external call.
 type HashEmbedder struct{}
@@ -80,6 +94,96 @@ func (e *OllamaEmbedder) Embed(text string) ([]float32, error) {
 		return nil, err
 	}
 	return result.Embedding, nil
+}
+
+// ArkEmbedder calls Volcengine Ark's multimodal embeddings API. Agent Plan
+// subscribers must provide a base URL ending in /api/plan/v3 so requests stay
+// inside the package instead of falling through to the pay-as-you-go endpoint.
+type ArkEmbedder struct {
+	BaseURL   string
+	APIKey    string
+	Model     string
+	Dimension int
+	Timeout   time.Duration
+}
+
+func NewArkEmbedder(baseURL, apiKey, model string, dimension int) *ArkEmbedder {
+	if dimension <= 0 {
+		dimension = 1024
+	}
+	return &ArkEmbedder{
+		BaseURL:   strings.TrimSuffix(baseURL, "/"),
+		APIKey:    strings.TrimSpace(apiKey),
+		Model:     strings.TrimSpace(model),
+		Dimension: dimension,
+		Timeout:   30 * time.Second,
+	}
+}
+
+func (e *ArkEmbedder) endpoint() string {
+	if strings.HasSuffix(e.BaseURL, "/embeddings/multimodal") {
+		return e.BaseURL
+	}
+	return e.BaseURL + "/embeddings/multimodal"
+}
+
+func (e *ArkEmbedder) Embed(text string) ([]float32, error) {
+	if e.BaseURL == "" || e.APIKey == "" || e.Model == "" {
+		return nil, fmt.Errorf("ark embedding: baseURL, API key, or model not configured")
+	}
+	if !strings.Contains(strings.ToLower(e.BaseURL), "/api/plan/v3") {
+		return nil, fmt.Errorf("ark embedding: refusing non-Agent-Plan base URL %q", e.BaseURL)
+	}
+
+	body, err := json.Marshal(struct {
+		Model          string           `json:"model"`
+		Input          []map[string]any `json:"input"`
+		Dimensions     int              `json:"dimensions"`
+		EncodingFormat string           `json:"encoding_format"`
+	}{
+		Model: e.Model,
+		Input: []map[string]any{{
+			"type": "text",
+			"text": text,
+		}},
+		Dimensions:     e.Dimension,
+		EncodingFormat: "float",
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, e.endpoint(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+e.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: e.Timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("ark embedding: status %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	}
+
+	var result struct {
+		Data struct {
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("ark embedding: decode response: %w", err)
+	}
+	if len(result.Data.Embedding) != e.Dimension {
+		return nil, fmt.Errorf("ark embedding: expected %d dimensions, got %d", e.Dimension, len(result.Data.Embedding))
+	}
+	return result.Data.Embedding, nil
 }
 
 // CosineSim computes cosine similarity between two vectors.

@@ -14,7 +14,7 @@
 
 - **实时在线**：使用飞书 WebSocket 长连接，不依赖公网 webhook。
 - **按需思考**：普通聊天跳过不必要的工具分类；复杂请求再进入 Planner。
-- **本地优先**：文档解析、OCR、embedding、媒体存储和部分记忆能力可留在本机。
+- **本地优先**：文档解析、OCR、媒体存储和部分记忆能力可留在本机；embedding 可选本地或 Agent Plan。
 - **长期记忆**：短期会话、结构化事实、聊天归档、图片归档和关系图谱分层管理。
 - **真实工具**：支持 GitHub、PDF、健康检查、外部搜索、媒体检索和消息撤回。
 - **过程可见**：飞书流式卡片与 macOS 灵动岛同时反馈 Agent 状态。
@@ -28,7 +28,7 @@
 | --- | --- |
 | 飞书交互 | 群聊、私聊、@ 识别、CardKit 流式回复、消息编辑、表情和撤回 |
 | Agent 调度 | Function Calling、上下文 Planner、意图快速路径、分阶段延迟日志 |
-| 记忆系统 | 短期状态、本地 JSON 长期事实、Ollama 语义检索 |
+| 记忆系统 | 短期状态、本地 JSON 长期事实、Agent Plan / Ollama 语义检索 |
 | 文档 RAG | MinerU 解析 PDF、LightRAG 图谱/向量索引、REST 检索与答案引用 |
 | 图片理解 | Apple Vision OCR、飞书 OCR 降级、本地视觉模型、内容寻址媒体库 |
 | GitHub 近况翻译 | 先记住项目在帮助谁，再把每次工作进展翻译成普通人能懂的话 |
@@ -61,7 +61,7 @@
 
 以下依赖均为可选：
 
-- Ollama 与 embedding / vision 模型
+- Ollama 与本地 embedding / vision 模型
 - MinerU
 - LightRAG
 - Alibaba Open Code Review
@@ -200,7 +200,7 @@ uv venv .venv-mineru --python python3.12
 uv pip install --python .venv-mineru/bin/python 'mineru[pipeline]' six
 
 uv venv .venv-lightrag --python python3.12
-uv pip install --python .venv-lightrag/bin/python 'lightrag-hku[api]' ollama
+uv pip install --python .venv-lightrag/bin/python 'lightrag-hku[api]'
 umask 077
 openssl rand -hex 32 > .lightrag-api-key
 ```
@@ -213,8 +213,13 @@ MINERU_BACKEND=pipeline
 MINERU_MODEL_SOURCE=modelscope
 LIGHTRAG_BASE_URL=http://127.0.0.1:9621
 LIGHTRAG_API_KEY_FILE=.lightrag-api-key
+LIGHTRAG_LLM_MODEL=doubao-seed-2-0-mini-260215
 LIGHTRAG_QUERY_MODE=mix
 LIGHTRAG_FALLBACK_LOCAL=true
+MEMORY_EMBEDDING_PROVIDER=ark
+MEMORY_EMBEDDING_BASE_URL=https://ark.cn-beijing.volces.com/api/plan/v3
+MEMORY_EMBEDDING_MODEL=doubao-embedding-vision-251215
+MEMORY_EMBEDDING_DIMENSION=1024
 ```
 
 启动 REST 服务：
@@ -223,7 +228,7 @@ LIGHTRAG_FALLBACK_LOCAL=true
 ./scripts/run_lightrag.sh
 ```
 
-owner 给机器人发送 PDF 后，MinerU 先生成结构化 Markdown，LightRAG 再异步抽取实体关系并建立图谱/向量索引。查询优先走 LightRAG REST API；服务不可用或无结果时回退到本地向量索引。回答会附带来源引用。
+owner 给机器人发送 PDF 后，MinerU 先生成结构化 Markdown，LightRAG 再异步抽取实体关系并建立图谱/向量索引。`scripts/run_lightrag.sh` 会让建图、mix 查询和向量化都走 Agent Plan 专属 `/api/plan/v3`；本地兼容层只监听 `127.0.0.1`，用于把 LightRAG 的标准 embedding 请求转换为火山多模态 embedding 请求。查询优先走 LightRAG REST API；服务不可用或无结果时回退到本地索引。回答会附带来源引用。
 
 烟测：
 
@@ -302,6 +307,7 @@ git grep -nE 'sk-|cli_[A-Za-z0-9]+|ou_[A-Za-z0-9]+|password@tcp'
 cmd/bot/             机器人主进程与 GitHub Actions 模式
 cmd/doctor/          本地依赖、模型和飞书健康检查
 cmd/docsmoke/        PDF 解析、切片、embedding 与检索烟测
+cmd/embeddingproxy/  Agent Plan 多模态 embedding 的本机 OpenAI 兼容层
 cmd/mediactl/        媒体导入、修复与幂等重新入库
 cmd/memtool/         记忆迁移、清洗、检索与诊断
 cmd/rageval/         检索质量、隐私边界与延迟评测
@@ -310,7 +316,7 @@ internal/feishu/     飞书 OpenAPI、长连接与 CardKit
 internal/github/     GitHub 活动、仓库上下文与 Open Code Review
 internal/island/     macOS SwiftUI 灵动岛与 Go 事件桥
 internal/llm/        OpenAI / Anthropic 协议客户端与工具调用
-internal/memory/     本地 JSON 长期记忆与 Ollama 语义检索
+internal/memory/     本地 JSON 长期记忆与 Agent Plan / Ollama 语义检索
 internal/documents/  MinerU 解析、LightRAG REST 与本地向量降级
 internal/media/      内容寻址媒体库
 internal/ocr/        Apple Vision OCR 调用层
