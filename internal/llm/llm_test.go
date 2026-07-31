@@ -239,6 +239,33 @@ func TestChatWithTools(t *testing.T) {
 	}
 }
 
+func TestChatRejectsEmptyContent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":""}}]}`))
+	}))
+	defer server.Close()
+	_, err := NewClient("test-key", server.URL, "test-model").Chat(
+		context.Background(), []Message{{Role: "user", Content: "json"}},
+	)
+	if err == nil || !strings.Contains(err.Error(), "empty content") {
+		t.Fatalf("expected empty-content error, got %v", err)
+	}
+}
+
+func TestChatWithToolsRejectsEmptyAssistantMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":""}}]}`))
+	}))
+	defer server.Close()
+	_, err := NewClient("test-key", server.URL, "test-model").ChatWithTools(
+		context.Background(), []Message{{Role: "user", Content: "choose"}},
+		[]ToolDefinition{{Type: "function", Function: FunctionDefinition{Name: "noop", Parameters: map[string]interface{}{"type": "object"}}}},
+	)
+	if err == nil || !strings.Contains(err.Error(), "empty assistant message") {
+		t.Fatalf("expected empty-assistant error, got %v", err)
+	}
+}
+
 func TestLiveChat(t *testing.T) {
 	if os.Getenv("LIVE_LLM_TEST") != "1" {
 		t.Skip("set LIVE_LLM_TEST=1 to run against a configured provider")

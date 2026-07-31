@@ -180,7 +180,7 @@ func openMemoryStore(cfg *config.Config) (memory.MemoryStore, error) {
 			EmbeddingDimension:    cfg.MemoryEmbeddingDimension,
 		})
 	}
-	return memory.NewStore(cfg.ProfileID, "memory_data")
+	return memory.NewSearchStore(cfg.ProfileID, "memory_data", embedder)
 }
 
 func migrateJSONMemories(cfg *config.Config, target memory.MemoryStore) {

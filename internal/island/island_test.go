@@ -1,10 +1,21 @@
 package island
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
 )
+
+func TestEventAlwaysEncodesEmptyDetailForNativeHelper(t *testing.T) {
+	data, err := json.Marshal(Event{ID: "pending", Phase: PhasePending})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"detail":""`) {
+		t.Fatalf("native helper requires detail field, got %s", data)
+	}
+}
 
 func TestNormalizeEventTrimsAndBoundsUserVisibleText(t *testing.T) {
 	event := normalizeEvent(Event{

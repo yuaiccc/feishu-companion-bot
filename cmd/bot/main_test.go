@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,18 @@ import (
 	"feishu-companion-bot/internal/memory"
 	"feishu-companion-bot/internal/profile"
 	"feishu-companion-bot/internal/search"
+	"feishu-companion-bot/internal/state"
 )
+
+type fakeGitHubSender struct {
+	err   error
+	calls int
+}
+
+func (f *fakeGitHubSender) SendText(context.Context, string, string) (string, error) {
+	f.calls++
+	return "om_test", f.err
+}
 
 type mockMemoryStore struct {
 	items []memory.Memory
@@ -111,6 +123,64 @@ func TestBotIslandToolDetail(t *testing.T) {
 		if got := botIslandToolDetail(intent); got != want {
 			t.Errorf("botIslandToolDetail(%q) = %q, want %q", intent, got, want)
 		}
+	}
+}
+
+func TestPendingReminderOnlyAfterThresholdAndClearsOnReply(t *testing.T) {
+	manager := newStateManager()
+	manager.UpdateMessage(feishu.Message{ChatID: "oc_test", Content: "有人吗"}, "owner")
+	manager.mu.Lock()
+	manager.items["oc_test"].LastActiveAt = time.Now().Add(-2 * time.Minute)
+	manager.mu.Unlock()
+
+	count, pending := manager.PendingReminder("oc_test", time.Now(), 90*time.Second)
+	if !pending || count != 1 {
+		t.Fatalf("pending reminder = (%d, %v)", count, pending)
+	}
+	manager.MarkBotReply("oc_test")
+	if count, pending = manager.PendingReminder("oc_test", time.Now(), 0); pending || count != 0 {
+		t.Fatalf("reminder did not clear = (%d, %v)", count, pending)
+	}
+}
+
+func TestEndsWithPunctHandlesChineseUTF8(t *testing.T) {
+	for _, text := range []string{"你好。", "先这样，", "真的吗？", "好的！", "next\n"} {
+		if !endsWithPunct(text) {
+			t.Errorf("endsWithPunct(%q) = false", text)
+		}
+	}
+	if endsWithPunct("继续") {
+		t.Fatal("plain Chinese text should not trigger punctuation flush")
+	}
+}
+
+func TestCheckGitHubMarksSentOnlyAfterDelivery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"id":"event-1","type":"PushEvent","repo":{"name":"owner/repo"},"payload":{"commits":[{"message":"fix delivery"}]},"created_at":"2026-07-31T10:00:00Z"}]`))
+	}))
+	defer server.Close()
+	cfg := &config.Config{GitHubUsername: "owner", FeishuChatID: "oc_test", GitHubProjectAgentEnabled: false}
+	prof := &profile.Profile{OwnerName: "老板"}
+
+	failedState, err := state.Load(t.TempDir(), "profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failedSender := &fakeGitHubSender{err: errors.New("send failed")}
+	checkGitHub(context.Background(), cfg, github.NewClientWithBaseURL("owner", "", server.URL), failedSender, nil, failedState, prof)
+	if failedState.HasSent("event-1") {
+		t.Fatal("failed delivery must remain retryable")
+	}
+
+	sentState, err := state.Load(t.TempDir(), "profile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := &fakeGitHubSender{}
+	checkGitHub(context.Background(), cfg, github.NewClientWithBaseURL("owner", "", server.URL), sender, nil, sentState, prof)
+	if !sentState.HasSent("event-1") || sender.calls != 1 {
+		t.Fatalf("successful delivery was not committed: sent=%v calls=%d", sentState.HasSent("event-1"), sender.calls)
 	}
 }
 
@@ -251,6 +321,9 @@ func TestClassifyIntentUsesStandardFunctionCall(t *testing.T) {
 		}
 		if len(request.Tools) == 0 {
 			t.Fatal("expected standard tools in intent request")
+		}
+		if request.Thinking == nil || request.Thinking.Type != "disabled" {
+			t.Fatalf("short tool-selection call must disable thinking: %#v", request.Thinking)
 		}
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_doc","type":"function","function":{"name":"search_documents","arguments":"{\"query\":\"论文结论\"}"}}]}}]}`))
 	}))

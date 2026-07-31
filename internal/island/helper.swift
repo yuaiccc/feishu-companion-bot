@@ -30,6 +30,9 @@ private struct ActivityIndicator: View {
             case "error":
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(Color(red: 1.0, green: 0.38, blue: 0.35))
+            case "pending":
+                Image(systemName: "bubble.left.and.exclamationmark.fill")
+                    .foregroundStyle(Color(red: 1.0, green: 0.66, blue: 0.2))
             case "memory":
                 Image(systemName: "brain.head.profile")
                     .foregroundStyle(Color(red: 0.64, green: 0.51, blue: 1.0))
@@ -138,6 +141,7 @@ private struct IslandView: View {
         case "memory": return "记忆"
         case "tool": return "工具"
         case "generating": return "生成中"
+        case "pending": return "待回复"
         case "completed": return "完成"
         case "error": return "失败"
         default: return ""
@@ -161,6 +165,7 @@ private final class IslandController {
         let generation = hideGeneration
 
         guard state.visible else {
+            guard state.id == model.state.id else { return }
             hide(state, generation: generation)
             return
         }

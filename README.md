@@ -116,7 +116,7 @@ go run ./cmd/doctor -online
 
 默认 `DRY_RUN=true`，机器人只打印结果而不发送。完成飞书权限和事件订阅配置、通过 smoke test 后，再改为 `false`。
 
-飞书应用配置见 [docs/飞书配置.md](docs/飞书配置.md)，本地常驻与 GitHub Actions 兜底见 [docs/开源部署.md](docs/开源部署.md)。
+飞书应用配置见 [docs/飞书配置.md](docs/飞书配置.md)，本地常驻部署见 [docs/开源部署.md](docs/开源部署.md)。
 
 ## macOS 灵动岛
 
@@ -128,6 +128,7 @@ go run ./cmd/doctor -online
 - 在硬件刘海两侧展示标题、阶段和简短状态。
 - 使用 SwiftUI `interpolatingSpring` 进行带惯性的展开和收回。
 - 私聊、群聊被 @、工具调用、记忆检索、模型生成和 GitHub 近况整理期间自动出现。
+- 本地进程收到群消息后若超过 90 秒仍未完成回复，会持续显示“待回复”；成功回复后自动清除。
 - 完成或失败后自动收起，空闲时不常驻。
 
 临时关闭：
@@ -136,7 +137,7 @@ go run ./cmd/doctor -online
 FEISHU_AGENT_ISLAND=false
 ```
 
-Linux 和 GitHub Actions 会自动使用无界面实现，不影响机器人回复。
+Linux 会自动使用无界面实现，不影响机器人回复。
 
 ## GitHub 近况的白话解释
 
@@ -304,7 +305,7 @@ git grep -nE 'sk-|cli_[A-Za-z0-9]+|ou_[A-Za-z0-9]+|password@tcp'
 ## 项目结构
 
 ```text
-cmd/bot/             机器人主进程与 GitHub Actions 模式
+cmd/bot/             本地机器人主进程
 cmd/doctor/          本地依赖、模型和飞书健康检查
 cmd/docsmoke/        PDF 解析、切片、embedding 与检索烟测
 cmd/embeddingproxy/  Agent Plan 多模态 embedding 的本机 OpenAI 兼容层

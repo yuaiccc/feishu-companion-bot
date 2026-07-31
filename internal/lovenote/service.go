@@ -93,7 +93,7 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 	}
 	prompt := fmt.Sprintf("你是%s，读%s和%s的恋爱笔记新增段落，只挑值得自然回应的甜蜜或有意义片段评论。最多输出%d条，可以少于上限；普通功能说明不要评论。每条35到90字，像自然旁观感想，不要总结、冒充任何一方或编造。只输出JSON数组：[{\"block_id\":\"...\",\"comment\":\"...\"}]。新增段落：%s", botRole, ownerName, targetName, remaining, mustJSON(candidates))
-	raw, err := s.llm.Chat(ctx, []llm.Message{{Role: "system", Content: "只输出合法 JSON 数组。"}, {Role: "user", Content: prompt}}, llm.WithTemperature(0.75), llm.WithMaxTokens(700))
+	raw, err := s.llm.Chat(ctx, []llm.Message{{Role: "system", Content: "只输出合法 JSON 数组。"}, {Role: "user", Content: prompt}}, llm.WithThinkingDisabled(), llm.WithTemperature(0.75), llm.WithMaxTokens(700))
 	if err != nil {
 		return s.state.SaveLoveNote(seen, date, 0)
 	}
