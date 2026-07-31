@@ -316,9 +316,9 @@ func (s *SearchStore) SearchRelevantWithOptions(query, audience string, opts Ret
 	if len(results) == 0 {
 		results = s.keywordRetrieved(query, audience, opts.TopK)
 	}
-	s.Store.mu.Lock()
-	s.Store.touchRetrieved(results)
-	s.Store.mu.Unlock()
+	s.mu.Lock()
+	s.touchRetrieved(results)
+	s.mu.Unlock()
 	return results
 }
 
