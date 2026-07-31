@@ -8,7 +8,9 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -227,7 +229,9 @@ type SearchOptions struct {
 // SearchStore augments Store with embedding-based retrieval.
 type SearchStore struct {
 	*Store
-	embedder Embedder
+	embedder   Embedder
+	vectorMu   sync.RWMutex
+	vectorMemo map[string][]float32
 }
 
 // NewSearchStore creates a search-capable memory store.
@@ -239,58 +243,15 @@ func NewSearchStore(profileID, dataDir string, embedder Embedder) (*SearchStore,
 	if embedder == nil {
 		embedder = &HashEmbedder{}
 	}
-	return &SearchStore{Store: store, embedder: embedder}, nil
+	return &SearchStore{Store: store, embedder: embedder, vectorMemo: make(map[string][]float32)}, nil
 }
 
 // SemanticSearch finds memories by embedding similarity.
 func (s *SearchStore) SemanticSearch(query string, opts SearchOptions) []string {
-	if opts.TopK <= 0 {
-		opts.TopK = 5
-	}
-	queryVec, err := s.embedder.Embed(query)
-	if err != nil || queryVec == nil {
-		return KeywordSearch(s.Store, query, opts.TopK, opts.FilterOwner)
-	}
-
-	var scored []struct {
-		text  string
-		score float32
-	}
-
-	for _, m := range s.All() {
-		// visibility filter
-		if opts.FilterOwner == "owner" && m.Visibility == VisPrivate {
-			continue
-		}
-		if opts.FilterOwner == "target" && (m.Visibility == VisOwnerOnly || m.Visibility == VisPrivate) {
-			continue
-		}
-
-		memVec, err := s.embedder.Embed(m.Content)
-		if err != nil || memVec == nil {
-			continue
-		}
-		score := CosineSim(queryVec, memVec)
-		if score >= opts.MinScore {
-			scored = append(scored, struct {
-				text  string
-				score float32
-			}{m.Content, score})
-		}
-	}
-
-	// sort by score descending
-	for i := 0; i < len(scored); i++ {
-		for j := i + 1; j < len(scored); j++ {
-			if scored[j].score > scored[i].score {
-				scored[i], scored[j] = scored[j], scored[i]
-			}
-		}
-	}
-
-	var results []string
-	for i := 0; i < min(opts.TopK, len(scored)); i++ {
-		results = append(results, scored[i].text)
+	retrieved := s.searchSemantic(query, opts.FilterOwner, opts.TopK, opts.MinScore)
+	results := make([]string, 0, len(retrieved))
+	for _, item := range retrieved {
+		results = append(results, item.Text)
 	}
 	return results
 }
@@ -328,37 +289,157 @@ func (s *SearchStore) KeywordSearch(query string, opts SearchOptions) []string {
 	return KeywordSearch(s.Store, query, opts.TopK, opts.FilterOwner)
 }
 
-// Search delegates to KeywordSearch for backward compatibility with Store.Search.
+// Search performs semantic retrieval while retaining the MemoryStore API.
 func (s *SearchStore) Search(query string, audience string) []string {
-	return s.KeywordSearch(query, SearchOptions{TopK: 5, FilterOwner: audience})
+	results := s.SearchRelevantWithOptions(query, audience, RetrievalOptions{TopK: 5, IncludeBotMemory: true})
+	texts := make([]string, 0, len(results))
+	for _, result := range results {
+		texts = append(texts, result.Text)
+	}
+	return texts
 }
 
 func (s *SearchStore) SearchRelevant(query string, audience string) []RetrievedMemory {
-	texts := s.Search(query, audience)
-	results := make([]RetrievedMemory, 0, len(texts))
-	for _, text := range texts {
-		results = append(results, RetrievedMemory{
-			Text:       text,
-			MemoryType: InferMemoryType(text),
-			SourceType: "local_memory",
-			Importance: NormalizeImportance(0, InferMemoryType(text)),
-			Confidence: NormalizeConfidence(0, InferMemoryType(text)),
-		})
+	return s.SearchRelevantWithOptions(query, audience, RetrievalOptions{TopK: 8, IncludeBotMemory: true})
+}
+
+func (s *SearchStore) SearchRelevantWithOptions(query, audience string, opts RetrievalOptions) []RetrievedMemory {
+	if !opts.IncludeBotMemory {
+		return nil
 	}
-	sortRetrievedMemories(results)
+	if opts.TopK <= 0 {
+		opts.TopK = 8
+	}
+	// Positive cosine alone is not enough for semantic relevance: modern
+	// embedding models often assign a small positive score to unrelated prose.
+	results := s.searchSemantic(query, audience, opts.TopK, 0.35)
+	if len(results) == 0 {
+		results = s.keywordRetrieved(query, audience, opts.TopK)
+	}
+	s.mu.Lock()
+	s.touchRetrieved(results)
+	s.mu.Unlock()
 	return results
+}
+
+type semanticResult struct {
+	memory RetrievedMemory
+	score  float32
+}
+
+func (s *SearchStore) searchSemantic(query, audience string, topK int, minScore float32) []RetrievedMemory {
+	query = strings.TrimSpace(query)
+	if query == "" || s.embedder == nil {
+		return nil
+	}
+	queryVec, err := s.embedder.Embed(query)
+	if err != nil || len(queryVec) == 0 {
+		return nil
+	}
+
+	memories := s.All()
+	scored := make([]semanticResult, 0, len(memories))
+	var scoredMu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for _, item := range memories {
+		if IsExpired(item.ExpiresAt) || !s.visibleTo(item, audience) {
+			continue
+		}
+		item := item
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			vector, vectorErr := s.memoryVector(item)
+			<-sem
+			if vectorErr != nil || len(vector) == 0 {
+				return
+			}
+			score := CosineSim(queryVec, vector)
+			if score < minScore {
+				return
+			}
+			result := retrievedFromMemory(item)
+			scoredMu.Lock()
+			scored = append(scored, semanticResult{memory: result, score: score})
+			scoredMu.Unlock()
+		}()
+	}
+	wg.Wait()
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score == scored[j].score {
+			return scored[i].memory.Importance > scored[j].memory.Importance
+		}
+		return scored[i].score > scored[j].score
+	})
+	if len(scored) > topK {
+		scored = scored[:topK]
+	}
+	results := make([]RetrievedMemory, 0, len(scored))
+	for _, item := range scored {
+		results = append(results, item.memory)
+	}
+	return results
+}
+
+func (s *SearchStore) memoryVector(item Memory) ([]float32, error) {
+	// Derive the cache key from the current content. A caller may update an
+	// existing Memory while accidentally retaining its old persisted Hash.
+	key := HashContent(item.Content)
+	s.vectorMu.RLock()
+	cached := s.vectorMemo[key]
+	s.vectorMu.RUnlock()
+	if len(cached) > 0 {
+		return cached, nil
+	}
+	vector, err := s.embedder.Embed(item.Content)
+	if err != nil || len(vector) == 0 {
+		return vector, err
+	}
+	s.vectorMu.Lock()
+	s.vectorMemo[key] = vector
+	s.vectorMu.Unlock()
+	return vector, nil
+}
+
+func (s *SearchStore) keywordRetrieved(query, audience string, topK int) []RetrievedMemory {
+	query = strings.ToLower(strings.TrimSpace(query))
+	if query == "" {
+		return nil
+	}
+	results := make([]RetrievedMemory, 0, topK)
+	for _, item := range s.All() {
+		if IsExpired(item.ExpiresAt) || !s.visibleTo(item, audience) ||
+			!strings.Contains(strings.ToLower(item.Content), query) {
+			continue
+		}
+		results = append(results, retrievedFromMemory(item))
+		if len(results) >= topK {
+			break
+		}
+	}
+	return results
+}
+
+func retrievedFromMemory(item Memory) RetrievedMemory {
+	memoryType := NormalizeMemoryType(item.MemoryType, item.Content)
+	return RetrievedMemory{
+		ID:         item.ID,
+		Text:       item.Content,
+		MemoryType: memoryType,
+		SourceType: item.SourceType,
+		Importance: NormalizeImportance(item.Importance, memoryType),
+		Confidence: NormalizeConfidence(item.Confidence, memoryType),
+		LastUsedAt: item.LastUsedAt,
+		ExpiresAt:  item.ExpiresAt,
+		CreatedAt:  item.CreatedAt,
+	}
 }
 
 // Delete removes a memory by ID.
 func (s *SearchStore) Delete(id string) error {
 	return s.Store.Delete(id)
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 var _ = json.Marshal // compile check

@@ -2,7 +2,7 @@
 //
 // The package is deliberately best-effort: failures in the optional native UI
 // must never delay or fail a Feishu reply. Non-macOS builds use a no-op
-// publisher so GitHub Actions and Linux deployments keep the same bot binary.
+// publisher so unsupported platforms keep the same bot binary.
 package island
 
 import (
@@ -20,6 +20,7 @@ const (
 	PhaseMemory     Phase = "memory"
 	PhaseTool       Phase = "tool"
 	PhaseGenerating Phase = "generating"
+	PhasePending    Phase = "pending"
 	PhaseCompleted  Phase = "completed"
 	PhaseError      Phase = "error"
 )
@@ -35,7 +36,7 @@ type Event struct {
 	ID      string `json:"id"`
 	Phase   Phase  `json:"phase"`
 	Title   string `json:"title"`
-	Detail  string `json:"detail,omitempty"`
+	Detail  string `json:"detail"`
 	Visible bool   `json:"visible"`
 }
 

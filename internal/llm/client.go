@@ -145,7 +145,13 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, opts ...Option) (stri
 	}
 	if c.protocol == ProtocolAnthropic {
 		message, err := c.anthropicChat(ctx, req)
-		return message.Content, err
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(message.Content) == "" {
+			return "", fmt.Errorf("empty content in response")
+		}
+		return message.Content, nil
 	}
 
 	body, err := json.Marshal(req)
@@ -178,7 +184,11 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, opts ...Option) (stri
 	if len(result.Choices) == 0 {
 		return "", fmt.Errorf("no choices in response")
 	}
-	return result.Choices[0].Message.Content, nil
+	content := result.Choices[0].Message.Content
+	if strings.TrimSpace(content) == "" {
+		return "", fmt.Errorf("empty content in response")
+	}
+	return content, nil
 }
 
 // ChatWithTools performs one standard OpenAI-compatible tool selection turn.
@@ -193,7 +203,14 @@ func (c *Client) ChatWithTools(ctx context.Context, msgs []Message, tools []Tool
 		option(&req)
 	}
 	if c.protocol == ProtocolAnthropic {
-		return c.anthropicChat(ctx, req)
+		message, err := c.anthropicChat(ctx, req)
+		if err != nil {
+			return Message{}, err
+		}
+		if strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 {
+			return Message{}, fmt.Errorf("empty assistant message in response")
+		}
+		return message, nil
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -221,7 +238,11 @@ func (c *Client) ChatWithTools(ctx context.Context, msgs []Message, tools []Tool
 	if len(result.Choices) == 0 {
 		return Message{}, fmt.Errorf("no choices in response")
 	}
-	return result.Choices[0].Message, nil
+	message := result.Choices[0].Message
+	if strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 {
+		return Message{}, fmt.Errorf("empty assistant message in response")
+	}
+	return message, nil
 }
 
 func (c *Client) ChatStream(ctx context.Context, msgs []Message, onChunk func(text string), opts ...Option) error {

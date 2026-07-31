@@ -102,6 +102,19 @@ func TestAgentPlanDefaultsToArkEmbedding(t *testing.T) {
 	}
 }
 
+func TestUnansweredReminderDefaultsAndOverrides(t *testing.T) {
+	t.Setenv("UNANSWERED_REMINDER_ENABLED", "false")
+	t.Setenv("UNANSWERED_REMINDER_AFTER_SECONDS", "12")
+	t.Setenv("UNANSWERED_REMINDER_CHECK_SECONDS", "3")
+	cfg := Load()
+	if cfg.UnansweredReminderEnabled {
+		t.Fatal("reminder enabled despite explicit false")
+	}
+	if cfg.UnansweredReminderAfter != 12*time.Second || cfg.UnansweredReminderCheck != 3*time.Second {
+		t.Fatalf("reminder durations = %s/%s", cfg.UnansweredReminderAfter, cfg.UnansweredReminderCheck)
+	}
+}
+
 func TestLLMProviderAPIKeyPrefersMatchingProvider(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "anthropic-key")
 	t.Setenv("OPENAI_API_KEY", "openai-key")

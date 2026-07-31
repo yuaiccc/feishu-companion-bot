@@ -108,6 +108,9 @@ type Config struct {
 	ProactiveTopicCheckInterval  time.Duration
 	ProactiveTopicCooldown       time.Duration
 	ProactiveTopicQuietPeriod    time.Duration
+	UnansweredReminderEnabled    bool
+	UnansweredReminderAfter      time.Duration
+	UnansweredReminderCheck      time.Duration
 
 	// Local document RAG (MinerU)
 	DocumentRAGEnabled       bool
@@ -251,6 +254,9 @@ func Load() *Config {
 		ProactiveTopicCheckInterval: getEnvDuration("PROACTIVE_TOPIC_CHECK_INTERVAL_SECONDS", 5*time.Minute),
 		ProactiveTopicCooldown:      getEnvDurationUnit("PROACTIVE_TOPIC_COOLDOWN_HOURS", 24*time.Hour, time.Hour),
 		ProactiveTopicQuietPeriod:   getEnvDurationUnit("PROACTIVE_TOPIC_QUIET_PERIOD_MINUTES", 30*time.Minute, time.Minute),
+		UnansweredReminderEnabled:   getEnvBool("UNANSWERED_REMINDER_ENABLED", true),
+		UnansweredReminderAfter:     getEnvDuration("UNANSWERED_REMINDER_AFTER_SECONDS", 90*time.Second),
+		UnansweredReminderCheck:     getEnvDuration("UNANSWERED_REMINDER_CHECK_SECONDS", 15*time.Second),
 
 		DocumentRAGEnabled:       getEnvBool("DOCUMENT_RAG_ENABLED", true),
 		MinerUCommand:            getEnv("MINERU_COMMAND", filepath.Join(".venv-mineru", "bin", "mineru")),

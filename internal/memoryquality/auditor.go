@@ -67,7 +67,7 @@ func (a *Auditor) Audit(ctx context.Context, memories []memory.Memory) (Report, 
 - 不确定时 keep；delete/rewrite 只有证据充分时 confidence 才能 >=0.9。
 
 待审计记忆：` + string(payload)
-		reply, err := a.client.Chat(ctx, []llm.Message{{Role: "system", Content: "你是谨慎、保守的记忆数据库审计器。"}, {Role: "user", Content: prompt}}, llm.WithTemperature(0), llm.WithMaxTokens(2200))
+		reply, err := a.client.Chat(ctx, []llm.Message{{Role: "system", Content: "你是谨慎、保守的记忆数据库审计器。"}, {Role: "user", Content: prompt}}, llm.WithThinkingDisabled(), llm.WithTemperature(0), llm.WithMaxTokens(2200))
 		if err != nil {
 			return report, err
 		}
