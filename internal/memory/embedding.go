@@ -343,7 +343,7 @@ func (s *SearchStore) searchSemantic(query, audience string, topK int, minScore 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
 	for _, item := range memories {
-		if IsExpired(item.ExpiresAt) || !s.Store.visibleTo(item, audience) {
+		if IsExpired(item.ExpiresAt) || !s.visibleTo(item, audience) {
 			continue
 		}
 		item := item
@@ -410,7 +410,7 @@ func (s *SearchStore) keywordRetrieved(query, audience string, topK int) []Retri
 	}
 	results := make([]RetrievedMemory, 0, topK)
 	for _, item := range s.All() {
-		if IsExpired(item.ExpiresAt) || !s.Store.visibleTo(item, audience) ||
+		if IsExpired(item.ExpiresAt) || !s.visibleTo(item, audience) ||
 			!strings.Contains(strings.ToLower(item.Content), query) {
 			continue
 		}
