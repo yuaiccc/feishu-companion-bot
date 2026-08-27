@@ -1,10 +1,24 @@
 package feishu
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
 )
+
+func TestParseBotInfoResponseShape(t *testing.T) {
+	var result struct {
+		Bot BotInfo `json:"bot"`
+	}
+	data := []byte(`{"bot":{"app_name":"每日简报","open_id":"ou_bot"}}`)
+	if err := json.Unmarshal(data, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Bot.AppName != "每日简报" || result.Bot.OpenID != "ou_bot" {
+		t.Fatalf("unexpected bot info: %+v", result.Bot)
+	}
+}
 
 func TestExtractFileInfo(t *testing.T) {
 	key, name := ExtractFileInfo("file", `{"file_key":"file_v2_abc","file_name":"研究报告.pdf"}`)

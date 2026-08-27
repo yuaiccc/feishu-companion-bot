@@ -17,6 +17,7 @@ type Config struct {
 	FeishuAppSecret    string
 	FeishuChatID       string
 	FeishuBotOpenID    string
+	FeishuBotName      string
 	FeishuOwnerOpenID  string
 	FeishuTargetOpenID string
 	FeishuReadMsg      bool
@@ -191,6 +192,7 @@ func Load() *Config {
 		FeishuAppSecret:    getEnv("FEISHU_APP_SECRET", ""),
 		FeishuChatID:       getEnv("FEISHU_CHAT_ID", ""),
 		FeishuBotOpenID:    getEnv("FEISHU_BOT_OPEN_ID", ""),
+		FeishuBotName:      getEnv("FEISHU_BOT_NAME", ""),
 		FeishuOwnerOpenID:  getEnv("FEISHU_OWNER_OPEN_ID", ""),
 		FeishuTargetOpenID: getEnv("FEISHU_TARGET_OPEN_ID", ""),
 		FeishuReadMsg:      getEnvBool("FEISHU_READ_MESSAGES", true),
@@ -219,7 +221,7 @@ func Load() *Config {
 		AppleVisionOCRPath:     getEnv("APPLE_VISION_OCR_BINARY", "bin/macos-vision-ocr"),
 		LocalOCRTimeout:        getEnvDuration("LOCAL_OCR_TIMEOUT_SECONDS", 15*time.Second),
 		// Keep local image captioning opt-in until the model store is available.
-		LocalVisionEnabled:     getEnvBool("LOCAL_VISION_ENABLED", false),
+		LocalVisionEnabled: getEnvBool("LOCAL_VISION_ENABLED", false),
 
 		GitHubUsername:                getEnv("GH_USERNAME", getEnv("GITHUB_USERNAME", "")),
 		GitHubToken:                   getEnv("GH_TOKEN", getEnv("GITHUB_TOKEN", "")),

@@ -2116,6 +2116,7 @@ func runBotMode() {
 	fsClient := feishu.NewClient(cfg.FeishuAppID, cfg.FeishuAppSecret, cfg.FeishuBotOpenID)
 	fsClient.SetOwnerOpenID(cfg.FeishuOwnerOpenID)
 	fsClient.SetTargetOpenID(cfg.FeishuTargetOpenID)
+	loadFeishuBotName(cfg, fsClient)
 	redisFeatures := openRedisFeatures(cfg)
 	globalRedisStore = redisFeatures
 	defer func() {
@@ -2188,7 +2189,7 @@ func runBotMode() {
 		botIsland.Close()
 		botIsland = island.Noop()
 	}()
-	publishBotIsland("bot-startup", island.PhaseCompleted, "飞书机器人", "本地服务已启动", true)
+	publishBotIsland("bot-startup", island.PhaseCompleted, botIslandName(cfg), "本地服务已启动", true)
 	if cfg.UnansweredReminderEnabled && strings.TrimSpace(cfg.FeishuChatID) != "" {
 		go unansweredReminderLoop(ctx, cfg)
 	}
@@ -3174,7 +3175,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	}
 
 	islandID := botIslandTaskID(msg)
-	islandTitle := botIslandTitle(msg, initialLabel)
+	islandTitle := botIslandTitle(msg, botIslandName(cfg))
 	islandVisible := msg.ChatType != "group" || msg.IsMentioned
 	islandSettled := false
 	if islandVisible {
@@ -3647,16 +3648,41 @@ func botIslandTaskID(msg feishu.Message) string {
 	return fmt.Sprintf("message-%d", time.Now().UnixNano())
 }
 
-func botIslandTitle(msg feishu.Message, sender string) string {
+func botIslandTitle(msg feishu.Message, botName string) string {
 	chatKind := "飞书私聊"
 	if msg.ChatType == "group" {
 		chatKind = "飞书群聊"
 	}
-	sender = strings.TrimSpace(sender)
-	if sender == "" {
+	botName = strings.TrimSpace(botName)
+	if botName == "" {
 		return chatKind
 	}
-	return sender + " · " + chatKind
+	return botName + " · " + chatKind
+}
+
+func botIslandName(cfg *config.Config) string {
+	if cfg != nil && strings.TrimSpace(cfg.FeishuBotName) != "" {
+		return strings.TrimSpace(cfg.FeishuBotName)
+	}
+	return "飞书机器人"
+}
+
+func loadFeishuBotName(cfg *config.Config, fs *feishu.Client) {
+	if cfg == nil || fs == nil {
+		return
+	}
+	ctx, cancel := stdctx.WithTimeout(stdctx.Background(), 10*time.Second)
+	defer cancel()
+	info, err := fs.GetBotInfo(ctx)
+	if err != nil {
+		log.Printf("[飞书身份] 获取机器人名称失败，使用配置回退: %v", err)
+		return
+	}
+	cfg.FeishuBotName = info.AppName
+	if info.OpenID != "" && cfg.FeishuBotOpenID == "" {
+		cfg.FeishuBotOpenID = info.OpenID
+	}
+	log.Printf("[飞书身份] 机器人名称=%s", info.AppName)
 }
 
 func botIslandToolDetail(intent Intent) string {
@@ -4015,9 +4041,14 @@ func fallbackMediaSummary(results []memory.MediaResult) string {
 
 func handleSearchIntent(ctx stdctx.Context, cfg *config.Config, fs *feishu.Client, msg feishu.Message, reactID string, llmClient *llm.Client, prof *profile.Profile) {
 	results, err := webSearch(msg.Content, cfg)
-	if err != nil || len(results) == 0 {
-		if _, replyErr := fs.ReplyText(ctx, fmt.Sprintf("小弟这边外部搜索暂时没接通，等%s电脑上的本地搜索服务稳一下再查。", prof.OwnerDisplay()), msg.MessageID); replyErr != nil {
+	if err != nil {
+		log.Printf("[外部搜索] 搜索失败: query=%q err=%v", msg.Content, err)
+		if _, replyErr := fs.ReplyText(ctx, "外部搜索暂时不可用，我稍后再试。", msg.MessageID); replyErr != nil {
 			log.Printf("[外部搜索] 失败提示发送失败: %v", replyErr)
+		}
+	} else if len(results) == 0 {
+		if _, replyErr := fs.ReplyText(ctx, "这次没有找到可核实的外部搜索结果。", msg.MessageID); replyErr != nil {
+			log.Printf("[外部搜索] 无结果提示发送失败: %v", replyErr)
 		}
 	} else {
 		summary := summarizeSearch(msg.Content, results, llmClient)

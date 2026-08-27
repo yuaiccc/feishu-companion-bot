@@ -82,6 +82,12 @@ type Message struct {
 	IsMentioned bool
 }
 
+// BotInfo contains the display identity of the current Feishu bot app.
+type BotInfo struct {
+	AppName string `json:"app_name"`
+	OpenID  string `json:"open_id"`
+}
+
 type Handlers struct {
 	OnMessage    func(msg Message)
 	OnPassiveMsg func(msg Message)
@@ -131,8 +137,8 @@ func (c *Client) SetOwnerOpenID(openID string) {
 	c.ownerOpenID = openID
 }
 
-// LabelSender maps a sender open_id to a readable name for conversation
-// context, so the LLM sees "三哥: ..." / "小弟: ..." instead of opaque open_ids.
+// LabelSender maps a sender open_id to a configured readable name for
+// conversation context instead of exposing opaque open_ids to the LLM.
 // Unknown users stay "对方"; only targetOpenID is labeled as the configured
 // target, preventing the bot from mistaking owner/other users for the target.
 func (c *Client) LabelSender(openid, ownerName, botName, targetName string) string {
@@ -165,6 +171,54 @@ func (c *Client) HealthCheck(ctx context.Context, chatID string) error {
 	}
 	_, err := c.do(ctx, "GET", fmt.Sprintf("/im/v1/chats/%s", url.PathEscape(chatID)), nil)
 	return err
+}
+
+// GetBotInfo returns the current app's bot identity from Feishu. The app name
+// is the source of truth for user-visible labels such as the macOS island.
+func (c *Client) GetBotInfo(ctx context.Context) (BotInfo, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := c.refreshToken(ctx); err != nil {
+			return BotInfo{}, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			"https://open.feishu.cn/open-apis/bot/v3/info", nil)
+		if err != nil {
+			return BotInfo{}, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		resp, err := c.httpCli.Do(req)
+		if err != nil {
+			return BotInfo{}, err
+		}
+		data, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return BotInfo{}, readErr
+		}
+		var result struct {
+			Code int     `json:"code"`
+			Msg  string  `json:"msg"`
+			Bot  BotInfo `json:"bot"`
+		}
+		if err := json.Unmarshal(data, &result); err != nil {
+			return BotInfo{}, fmt.Errorf("decode bot info: %w", err)
+		}
+		if result.Code == 99991663 && attempt == 0 {
+			c.token = ""
+			c.tokenTime = time.Time{}
+			continue
+		}
+		if result.Code != 0 {
+			return BotInfo{}, fmt.Errorf("bot info api %d: %s", result.Code, result.Msg)
+		}
+		result.Bot.AppName = strings.TrimSpace(result.Bot.AppName)
+		result.Bot.OpenID = strings.TrimSpace(result.Bot.OpenID)
+		if result.Bot.AppName == "" {
+			return BotInfo{}, fmt.Errorf("bot info returned an empty app name")
+		}
+		return result.Bot, nil
+	}
+	return BotInfo{}, fmt.Errorf("bot info api 99991663: token still invalid after retry")
 }
 
 func (c *Client) refreshToken(ctx context.Context) error {
