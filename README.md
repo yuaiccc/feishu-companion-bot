@@ -17,6 +17,7 @@
 - **本地优先**：文档解析、OCR、媒体存储和部分记忆能力可留在本机；embedding 可选本地或 Agent Plan。
 - **长期记忆**：短期会话、结构化事实、聊天归档、图片归档和关系图谱分层管理。
 - **真实工具**：支持 GitHub、PDF、健康检查、外部搜索、媒体检索和消息撤回。
+- **本机 Harness**：可让聊天、意图分类、Planner、记忆整理、搜索总结和 GitHub 项目解释统一调用本机 Claude Code CLI。
 - **过程可见**：飞书流式卡片与 macOS 灵动岛同时反馈 Agent 状态。
 - **安全降级**：LightRAG、CardKit、OCR 或外部 Agent 不可用时，回退到更简单的本地路径。
 
@@ -30,9 +31,9 @@
 | Agent 调度 | Function Calling、上下文 Planner、意图快速路径、分阶段延迟日志 |
 | 记忆系统 | 短期状态、本地 JSON 长期事实、Agent Plan / Ollama 语义检索 |
 | 文档 RAG | MinerU 解析 PDF、LightRAG 图谱/向量索引、REST 检索与答案引用 |
-| 图片理解 | Apple Vision OCR、飞书 OCR 降级、本地视觉模型、内容寻址媒体库 |
+| 图片理解 | 飞书 OCR、本地 Apple Vision OCR 回退、内容寻址媒体库 |
 | GitHub 近况翻译 | 先记住项目在帮助谁，再把每次工作进展翻译成普通人能懂的话 |
-| 外部工具 | DeerFlow、OpenClaw、健康检查、本机状态和飞书云文档评论 |
+| 外部工具 | DeerFlow、本机 Claude Code 搜索、健康检查、本机状态和飞书云文档评论 |
 | macOS 界面 | 菜单栏高度内的 SwiftUI 灵动岛、弹簧动画、自动收起 |
 
 ## 运行流程
@@ -65,7 +66,8 @@
 - MinerU
 - LightRAG
 - Alibaba Open Code Review
-- DeerFlow 或 OpenClaw
+- DeerFlow
+- Claude Code CLI（可选；需配置网页搜索/浏览 MCP）
 
 ### 2. 获取与构建
 
@@ -173,6 +175,44 @@ GITHUB_LOCAL_REPO_ROOTS=
 
 未安装 OCR、本地找不到仓库、超时或检查失败时，机器人仍会根据已保存的项目背景生成白话解释；证据不足时会明确使用保守说法，不猜测具体效果。
 
+## Redis：队列、缓存与可靠执行
+
+Redis 是可选的本地基础设施。启用后，日报使用 Redis Streams 保存待执行任务；GitHub 动态、私有仓库提交和仓库上下文使用短期缓存；日报发送使用幂等标记和分布式锁，避免机器人重启、多实例运行或重复触发造成重复推送。
+
+```env
+REDIS_QUEUE_ENABLED=true
+REDIS_FEATURES_ENABLED=true
+REDIS_URL=redis://127.0.0.1:6379/0
+REDIS_STREAM=github_digest_jobs
+REDIS_GROUP=github-digest-workers
+REDIS_CONSUMER=mac-local
+REDIS_MESSAGE_STREAM=feishu_message_jobs
+REDIS_MESSAGE_GROUP=feishu-message-workers
+REDIS_MESSAGE_CONSUMER=mac-local-messages
+
+# 可按部署规模调整
+REDIS_CACHE_TTL_SECONDS=300
+REDIS_IDEMPOTENCY_TTL_SECONDS=2592000
+REDIS_LOCK_TTL_SECONDS=1800
+```
+
+RedisInsight 连接同一个实例后，在 Browse 中搜索 `*` 可以查看：
+
+```text
+github_digest_jobs              日报 Stream 队列
+feishu_message_jobs             飞书入站消息 Stream 队列
+feishu_message_jobs:dead        超过重试次数的死信消息
+github:cache:events:*           GitHub 动态缓存
+github:cache:commits:*          私有仓库提交缓存
+github:cache:repo:*             仓库信息缓存
+github:digest:sent:*            已发送事件的幂等记录
+github:digest:lock:*            正在执行的日报锁
+```
+
+缓存默认 5 分钟后过期，仓库信息默认保留 12 小时；幂等记录默认保留 30 天；日报执行结束后分布式锁会主动释放。正常情况下 Stream 的 `Pending` 应为 0，失败任务最多自动重试 5 次，仍失败会转入对应的 `:dead` Stream 供排查。
+
+RedisInsight 只是管理界面，不需要一直打开；Redis 服务本身需要运行。Redis 不可用时，GitHub 缓存会回退到接口直连，日报队列会回退到进程内调度，已有的本地状态仍会用于基础去重。
+
 ## 记忆与 RAG
 
 ### 本地记忆
@@ -241,12 +281,35 @@ go run ./cmd/docsmoke \
 
 ## 图片与媒体
 
-macOS 默认先使用 Apple Vision 的 `VNRecognizeTextRequest`，失败后按配置回退到飞书 OCR。新图片以 SHA-256 内容哈希保存在私有媒体库中，并按 profile 和可见性过滤。
+默认先使用飞书 OCR，触发限流或接口失败时回退到 macOS Apple Vision 的 `VNRecognizeTextRequest`。本版本暂不启用本地 Ollama 视觉兜底；新图片以 SHA-256 内容哈希保存在私有媒体库中，并按 profile 和可见性过滤。
 
 ```bash
 make build
 bin/macos-vision-ocr /absolute/path/to/image.png zh-Hans,en-US
 ```
+
+## 外部搜索
+
+搜索可以直接调用本机 Claude Code CLI。将 `.env` 设置为：
+
+```env
+EXTERNAL_SEARCH_ENABLED=true
+EXTERNAL_SEARCH_BACKEND=claude_code
+CLAUDE_CODE_CLI=/Users/你的用户名/.local/bin/claude
+```
+
+Claude Code 必须在当前用户环境中拥有可用的网页搜索或浏览 MCP；没有联网工具时，机器人会按安全策略返回“搜索未接通”，不会把模型记忆中的链接当成搜索结果。调用使用无会话持久化模式，不会把每次搜索写成新的 Claude Code 会话。
+
+搜索进程使用 `--permission-mode dontAsk`，并在每次调用中禁用 `Bash`、`Edit`、`Write`、`NotebookEdit`、`Agent`、`Skill` 以及本地读文件工具，同时关闭 Chrome 控制。权限是这次搜索进程级别的，不会修改你平时使用 Claude Code 的全局权限；未显式允许的工具会直接拒绝，不会等待群聊里人工确认。
+
+如果希望整个机器人后端的模型调用都走本机 Claude Code，再设置：
+
+```env
+LLM_BACKEND=claude_code
+CLAUDE_CODE_CLI=/Users/你的用户名/.local/bin/claude
+```
+
+这只替换“模型推理 harness”，不会把飞书、Redis、GitHub、OCR、向量 embedding 等业务基础设施交给 Claude Code；工具执行仍由 Go 后端控制。
 
 导入已有媒体：
 

@@ -22,13 +22,14 @@ type Config struct {
 	FeishuReadMsg      bool
 
 	// LLM provider (legacy field names retained for compatibility)
+	LLMBackend      string
 	LLMProvider     string
 	LLMProtocol     string
 	DeepSeekAPIKey  string
 	DeepSeekBaseURL string
 	DeepSeekModel   string
 
-	// Ollama (for embeddings)
+	// Ollama (for embeddings and local vision)
 	OllamaBaseURL     string
 	OllamaModel       string
 	OllamaVisionModel string
@@ -49,18 +50,19 @@ type Config struct {
 	LocalOCRTimeout    time.Duration
 	LocalVisionEnabled bool
 
-	// SenseNova vision fallback
-	SenseNovaVisionEnabled bool
-	SenseNovaAPIKey        string
-	SenseNovaBaseURL       string
-	SenseNovaVisionModel   string
-	SenseNovaTimeout       time.Duration
-
 	// GitHub
-	GitHubUsername                string
-	GitHubToken                   string
-	GitHubPrivateRepos            []string
-	PollInterval                  time.Duration
+	GitHubUsername     string
+	GitHubToken        string
+	GitHubPrivateRepos []string
+	// PollInterval is deprecated: GitHub activity is now summarised once per day
+	// via GitHubDailyDigestTime. Kept for backward compatibility with old .env files.
+	PollInterval time.Duration
+	// GitHubDailyDigestTime is the local (UTC+8) HH:MM at which the daily
+	// GitHub activity digest card is sent. Empty disables the digest.
+	GitHubDailyDigestTime string
+	// GitHubDailyDigestWindowHours is how many hours back the digest scans for
+	// new events (default 24, i.e. roughly "today").
+	GitHubDailyDigestWindowHours  int
 	GitHubProjectAgentEnabled     bool
 	GitHubProjectAgentTimeout     time.Duration
 	GitHubProjectAgentConcurrency int
@@ -69,6 +71,20 @@ type Config struct {
 	GitHubOpenCodeReviewTimeout   time.Duration
 	GitHubOpenCodeReviewMaxFiles  int
 	GitHubLocalRepoRoots          []string
+
+	// Redis Streams job queue
+	RedisQueueEnabled    bool
+	RedisURL             string
+	RedisStream          string
+	RedisGroup           string
+	RedisConsumer        string
+	RedisMessageStream   string
+	RedisMessageGroup    string
+	RedisMessageConsumer string
+	RedisFeaturesEnabled bool
+	RedisCacheTTL        time.Duration
+	RedisIdempotencyTTL  time.Duration
+	RedisLockTTL         time.Duration
 
 	// Memory
 	MemoryEnabled             bool
@@ -132,13 +148,12 @@ type Config struct {
 	LightRAGFallbackLocal    bool
 
 	// External search
-	ExternalSearchEnabled    bool
-	ExternalSearchBackend    string
-	ExternalSearchFallbackOC bool
-	DeerFlowBackendDir       string
-	DeerFlowPython           string
-	DeerFlowGatewayURL       string
-	OpenClawCLI              string
+	ExternalSearchEnabled bool
+	ExternalSearchBackend string
+	DeerFlowBackendDir    string
+	DeerFlowPython        string
+	DeerFlowGatewayURL    string
+	ClaudeCodeCLI         string
 
 	// Local daily job
 	LocalDailyJobModule      string
@@ -169,6 +184,8 @@ func Load() *Config {
 	if _, err := os.Stat(lightRAGKeyFile); err == nil {
 		documentBackendDefault = "lightrag"
 	}
+	redisQueueEnabled := getEnvBool("REDIS_QUEUE_ENABLED", false)
+	redisFeaturesEnabled := getEnvBool("REDIS_FEATURES_ENABLED", redisQueueEnabled)
 	c := &Config{
 		FeishuAppID:        getEnv("FEISHU_APP_ID", ""),
 		FeishuAppSecret:    getEnv("FEISHU_APP_SECRET", ""),
@@ -179,6 +196,7 @@ func Load() *Config {
 		FeishuReadMsg:      getEnvBool("FEISHU_READ_MESSAGES", true),
 
 		LLMProvider:     llmProvider,
+		LLMBackend:      strings.ToLower(getEnv("LLM_BACKEND", "api")),
 		LLMProtocol:     llmProtocol,
 		DeepSeekAPIKey:  llmAPIKey,
 		DeepSeekBaseURL: llmBaseURL,
@@ -186,7 +204,7 @@ func Load() *Config {
 
 		OllamaBaseURL:     getEnv("OLLAMA_BASE_URL", getEnv("MEMORY_OLLAMA_BASE_URL", "http://localhost:11434")),
 		OllamaModel:       getEnv("OLLAMA_MODEL", getEnv("MEMORY_OLLAMA_EMBED_MODEL", "qwen3-embedding:0.6b")),
-		OllamaVisionModel: getEnv("OLLAMA_VISION_MODEL", "qwen2.5vl:3b"),
+		OllamaVisionModel: getEnv("OLLAMA_VISION_MODEL", "qwen3-vl:4b"),
 		MemoryEmbeddingProvider: strings.ToLower(getEnv(
 			"MEMORY_EMBEDDING_PROVIDER",
 			defaultEmbeddingProvider(llmBaseURL),
@@ -197,19 +215,17 @@ func Load() *Config {
 		FeishuOCREnabled:       getEnvBool("FEISHU_OCR_ENABLED", true),
 		FeishuOCRCooldown:      getEnvDuration("FEISHU_OCR_COOLDOWN_SECONDS", 5*time.Minute),
 		LocalOCREnabled:        getEnvBool("LOCAL_OCR_ENABLED", true),
-		LocalOCRBackend:        getEnv("LOCAL_OCR_BACKEND", "auto"),
+		LocalOCRBackend:        getEnv("LOCAL_OCR_BACKEND", "feishu"),
 		AppleVisionOCRPath:     getEnv("APPLE_VISION_OCR_BINARY", "bin/macos-vision-ocr"),
 		LocalOCRTimeout:        getEnvDuration("LOCAL_OCR_TIMEOUT_SECONDS", 15*time.Second),
-		LocalVisionEnabled:     getEnvBool("LOCAL_VISION_ENABLED", true),
-		SenseNovaVisionEnabled: getEnvBool("SENSENOVA_VISION_ENABLED", false),
-		SenseNovaAPIKey:        getEnv("SENSENOVA_API_KEY", getEnv("SENSENOVA_API_TOKEN", "")),
-		SenseNovaBaseURL:       getEnv("SENSENOVA_BASE_URL", "https://token.sensenova.cn/v1"),
-		SenseNovaVisionModel:   getEnv("SENSENOVA_VISION_MODEL", "sensenova-6.7-flash-lite"),
-		SenseNovaTimeout:       getEnvDuration("SENSENOVA_TIMEOUT_SECONDS", 90*time.Second),
+		// Keep local image captioning opt-in until the model store is available.
+		LocalVisionEnabled:     getEnvBool("LOCAL_VISION_ENABLED", false),
 
 		GitHubUsername:                getEnv("GH_USERNAME", getEnv("GITHUB_USERNAME", "")),
 		GitHubToken:                   getEnv("GH_TOKEN", getEnv("GITHUB_TOKEN", "")),
 		PollInterval:                  getEnvDuration("POLL_INTERVAL_SECONDS", time.Minute),
+		GitHubDailyDigestTime:         getEnv("GITHUB_DAILY_DIGEST_TIME", "23:00"),
+		GitHubDailyDigestWindowHours:  getEnvInt("GITHUB_DAILY_DIGEST_WINDOW_HOURS", 24),
 		GitHubProjectAgentEnabled:     getEnvBool("GITHUB_PROJECT_AGENT_ENABLED", true),
 		GitHubProjectAgentTimeout:     getEnvDurationUnit("GITHUB_PROJECT_AGENT_TIMEOUT_SECONDS", 12*time.Second, time.Second),
 		GitHubProjectAgentConcurrency: getEnvInt("GITHUB_PROJECT_AGENT_CONCURRENCY", 3),
@@ -218,6 +234,18 @@ func Load() *Config {
 		GitHubOpenCodeReviewTimeout:   getEnvDurationUnit("GITHUB_OPEN_CODE_REVIEW_TIMEOUT_SECONDS", 2*time.Minute, time.Second),
 		GitHubOpenCodeReviewMaxFiles:  getEnvInt("GITHUB_OPEN_CODE_REVIEW_MAX_FILES", 12),
 		GitHubLocalRepoRoots:          splitEnv(getEnv("GITHUB_LOCAL_REPO_ROOTS", ""), ","),
+		RedisQueueEnabled:             redisQueueEnabled,
+		RedisURL:                      getEnv("REDIS_URL", "redis://127.0.0.1:6379/0"),
+		RedisStream:                   getEnv("REDIS_STREAM", "github_digest_jobs"),
+		RedisGroup:                    getEnv("REDIS_GROUP", "github-digest-workers"),
+		RedisConsumer:                 getEnv("REDIS_CONSUMER", "mac-local"),
+		RedisMessageStream:            getEnv("REDIS_MESSAGE_STREAM", "feishu_message_jobs"),
+		RedisMessageGroup:             getEnv("REDIS_MESSAGE_GROUP", "feishu-message-workers"),
+		RedisMessageConsumer:          getEnv("REDIS_MESSAGE_CONSUMER", getEnv("REDIS_CONSUMER", "mac-local")+"-messages"),
+		RedisFeaturesEnabled:          redisFeaturesEnabled,
+		RedisCacheTTL:                 getEnvDuration("REDIS_CACHE_TTL_SECONDS", 5*time.Minute),
+		RedisIdempotencyTTL:           getEnvDuration("REDIS_IDEMPOTENCY_TTL_SECONDS", 30*24*time.Hour),
+		RedisLockTTL:                  getEnvDuration("REDIS_LOCK_TTL_SECONDS", 30*time.Minute),
 
 		MemoryEnabled:             getEnvBool("MEMORY_ENABLED", true),
 		MemoryConfirmationEnabled: getEnvBool("MEMORY_CONFIRMATION_ENABLED", true),
@@ -276,13 +304,12 @@ func Load() *Config {
 		LightRAGIngestTimeout:    getEnvDurationUnit("LIGHTRAG_INGEST_TIMEOUT_MINUTES", 15*time.Minute, time.Minute),
 		LightRAGFallbackLocal:    getEnvBool("LIGHTRAG_FALLBACK_LOCAL", true),
 
-		ExternalSearchEnabled:    getEnvBool("EXTERNAL_SEARCH_ENABLED", false),
-		ExternalSearchBackend:    getEnv("EXTERNAL_SEARCH_BACKEND", "deerflow"),
-		ExternalSearchFallbackOC: getEnvBool("EXTERNAL_SEARCH_FALLBACK_OPENCLAW", true),
-		DeerFlowBackendDir:       getEnv("DEERFLOW_BACKEND_DIR", ""),
-		DeerFlowPython:           getEnv("DEERFLOW_PYTHON", "python"),
-		DeerFlowGatewayURL:       getEnv("DEERFLOW_GATEWAY_URL", ""),
-		OpenClawCLI:              getEnv("OPENCLAW_CLI", "openclaw"),
+		ExternalSearchEnabled: getEnvBool("EXTERNAL_SEARCH_ENABLED", false),
+		ExternalSearchBackend: getEnv("EXTERNAL_SEARCH_BACKEND", "deerflow"),
+		DeerFlowBackendDir:    getEnv("DEERFLOW_BACKEND_DIR", ""),
+		DeerFlowPython:        getEnv("DEERFLOW_PYTHON", "python"),
+		DeerFlowGatewayURL:    getEnv("DEERFLOW_GATEWAY_URL", ""),
+		ClaudeCodeCLI:         getEnv("CLAUDE_CODE_CLI", "claude"),
 
 		LocalDailyJobModule:      getEnv("LOCAL_DAILY_JOB_MODULE", ""),
 		LocalDailyJobRunAt:       getEnv("LOCAL_DAILY_JOB_RUN_AT", "23:55"),

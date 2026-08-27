@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -30,6 +31,24 @@ var mentionRegex = regexp.MustCompile(`@_user_\d+`)
 var sdkCredentialRegex = regexp.MustCompile(`(?i)(access_key|ticket|token)=([^&\s]+)`)
 
 type safeSDKLogger struct{}
+
+type rateLimitError struct {
+	cause      error
+	retryAfter time.Duration
+}
+
+func (e *rateLimitError) Error() string { return e.cause.Error() }
+func (e *rateLimitError) Unwrap() error { return e.cause }
+
+// RateLimitRetryAfter returns Feishu's server-provided backoff when present.
+// The x-ogw-ratelimit-reset header is expressed in seconds.
+func RateLimitRetryAfter(err error) (time.Duration, bool) {
+	var rateErr *rateLimitError
+	if !errors.As(err, &rateErr) || rateErr.retryAfter <= 0 {
+		return 0, false
+	}
+	return rateErr.retryAfter, true
+}
 
 func (safeSDKLogger) Debug(context.Context, ...interface{}) {}
 func (safeSDKLogger) Info(context.Context, ...interface{})  {}
@@ -423,8 +442,25 @@ func (c *Client) DownloadImage(ctx context.Context, imageKey string) ([]byte, er
 // DownloadMessageFile downloads a file attached to a message. The hard byte
 // limit protects the bot from buffering arbitrarily large untrusted uploads.
 func (c *Client) DownloadMessageFile(ctx context.Context, messageID, fileKey string, maxBytes int64) ([]byte, error) {
-	if messageID == "" || fileKey == "" {
+	return c.DownloadMessageResource(ctx, messageID, fileKey, "file", maxBytes)
+}
+
+// DownloadMessageImage downloads an image attached to a user message. Feishu
+// uses the message-resource endpoint for inbound images; the /im/v1/images
+// endpoint is only for images uploaded by the bot itself.
+func (c *Client) DownloadMessageImage(ctx context.Context, messageID, imageKey string, maxBytes int64) ([]byte, error) {
+	return c.DownloadMessageResource(ctx, messageID, imageKey, "image", maxBytes)
+}
+
+// DownloadMessageResource downloads a file or image attached to a message.
+// The hard byte limit protects the bot from buffering arbitrarily large
+// untrusted uploads.
+func (c *Client) DownloadMessageResource(ctx context.Context, messageID, resourceKey, resourceType string, maxBytes int64) ([]byte, error) {
+	if messageID == "" || resourceKey == "" {
 		return nil, fmt.Errorf("empty message id or file key")
+	}
+	if resourceType != "file" && resourceType != "image" {
+		return nil, fmt.Errorf("unsupported message resource type %q", resourceType)
 	}
 	if maxBytes <= 0 {
 		maxBytes = 25 * 1024 * 1024
@@ -432,10 +468,7 @@ func (c *Client) DownloadMessageFile(ctx context.Context, messageID, fileKey str
 	if err := c.refreshToken(ctx); err != nil {
 		return nil, err
 	}
-	endpoint := fmt.Sprintf(
-		"https://open.feishu.cn/open-apis/im/v1/messages/%s/resources/%s?type=file",
-		url.PathEscape(messageID), url.PathEscape(fileKey),
-	)
+	endpoint := messageResourceEndpoint("https://open.feishu.cn", messageID, resourceKey, resourceType)
 	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -448,19 +481,26 @@ func (c *Client) DownloadMessageFile(ctx context.Context, messageID, fileKey str
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 800))
-		return nil, fmt.Errorf("download message file http %d: %s", resp.StatusCode, string(snippet))
+		return nil, fmt.Errorf("download message %s http %d: %s", resourceType, resp.StatusCode, string(snippet))
 	}
 	if resp.ContentLength > maxBytes {
-		return nil, fmt.Errorf("file exceeds limit: %d > %d bytes", resp.ContentLength, maxBytes)
+		return nil, fmt.Errorf("message %s exceeds limit: %d > %d bytes", resourceType, resp.ContentLength, maxBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file exceeds limit: more than %d bytes", maxBytes)
+		return nil, fmt.Errorf("message %s exceeds limit: more than %d bytes", resourceType, maxBytes)
 	}
 	return data, nil
+}
+
+func messageResourceEndpoint(baseURL, messageID, resourceKey, resourceType string) string {
+	return fmt.Sprintf(
+		"%s/open-apis/im/v1/messages/%s/resources/%s?type=%s",
+		strings.TrimRight(baseURL, "/"), url.PathEscape(messageID), url.PathEscape(resourceKey), resourceType,
+	)
 }
 
 func (c *Client) RecognizeImageText(ctx context.Context, image []byte, cooldown time.Duration) ([]string, error) {
@@ -479,8 +519,12 @@ func (c *Client) RecognizeImageText(ctx context.Context, image []byte, cooldown 
 	data, err := c.doOCR(ctx, body)
 	if err != nil {
 		if IsRateLimitError(err) && cooldown > 0 {
+			blockedFor := cooldown
+			if retryAfter, ok := RateLimitRetryAfter(err); ok {
+				blockedFor = retryAfter
+			}
 			c.ocrMu.Lock()
-			c.ocrBlockedUntil = time.Now().Add(cooldown)
+			c.ocrBlockedUntil = time.Now().Add(blockedFor)
 			c.ocrMu.Unlock()
 		}
 		return nil, err
@@ -521,13 +565,34 @@ func (c *Client) doOCR(ctx context.Context, body interface{}) (json.RawMessage, 
 		if len(snippet) > 800 {
 			snippet = snippet[:800]
 		}
-		return nil, fmt.Errorf("ocr api %d: %s (resp: %s)", result.Code, result.Msg, snippet)
+		baseErr := fmt.Errorf("ocr api %d: %s (http %d, resp: %s)", result.Code, result.Msg, resp.StatusCode, snippet)
+		if resp.StatusCode == http.StatusTooManyRequests || IsRateLimitError(baseErr) {
+			return nil, &rateLimitError{cause: baseErr, retryAfter: parseRateLimitReset(resp.Header.Get("x-ogw-ratelimit-reset"))}
+		}
+		return nil, baseErr
 	}
 	return result.Data, nil
 }
 
 func IsRateLimitError(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "99991400") || strings.Contains(err.Error(), "frequency limit"))
+	if err == nil {
+		return false
+	}
+	var rateErr *rateLimitError
+	return errors.As(err, &rateErr) || strings.Contains(err.Error(), "99991400") || strings.Contains(err.Error(), "frequency limit") || strings.Contains(err.Error(), "http 429")
+}
+
+func parseRateLimitReset(value string) time.Duration {
+	seconds, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	// Add a small cushion for clock/network skew, while avoiding an accidental
+	// multi-day local circuit breaker if a malformed header slips through.
+	if seconds > int64((24*time.Hour)/time.Second) {
+		seconds = int64((24 * time.Hour) / time.Second)
+	}
+	return time.Duration(seconds)*time.Second + time.Second
 }
 
 func (c *Client) UpdateTextMessage(ctx context.Context, messageID string, text string) error {
@@ -539,7 +604,16 @@ func (c *Client) UpdateTextMessage(ctx context.Context, messageID string, text s
 	return err
 }
 
+// SendCard sends an interactive card to a chat. The `card` argument may be
+// either a bare Card 2.0 body ({schema, header, body}) or the wrapped form
+// produced by buildCard() ({msg_type:"interactive", card:{...}}). The
+// wrapped form is unwrapped before being placed in the `content` field of
+// the message, because the IM message API expects content to be the card
+// body itself — not a wrapper that re-states msg_type.
 func (c *Client) SendCard(ctx context.Context, card map[string]interface{}, receiveID string) (string, error) {
+	if inner, ok := card["card"].(map[string]interface{}); ok {
+		card = inner
+	}
 	return c.sendMsg(ctx, receiveID, "interactive", card)
 }
 

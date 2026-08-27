@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"runtime"
 	"time"
 
@@ -27,10 +28,17 @@ func main() {
 	online := flag.Bool("online", false, "同时验证飞书鉴权和群访问")
 	flag.Parse()
 	cfg := config.Load()
+	llmCheck := require(cfg.DeepSeekAPIKey != "", "LLM_API_KEY/ANTHROPIC_API_KEY/DEEPSEEK_API_KEY 未配置")
+	llmDetail := cfg.LLMProtocol + "/" + cfg.DeepSeekModel
+	if cfg.LLMBackend == "claude_code" {
+		_, err := exec.LookPath(cfg.ClaudeCodeCLI)
+		llmCheck = err
+		llmDetail = "claude_code/" + cfg.ClaudeCodeCLI
+	}
 	checks := []check{
 		{name: "运行环境", detail: runtime.GOOS + "/" + runtime.GOARCH + " go=" + runtime.Version()},
 		{name: "飞书凭证", critical: true, err: require(cfg.FeishuAppID != "" && cfg.FeishuAppSecret != "", "FEISHU_APP_ID/SECRET 未配置")},
-		{name: "LLM", critical: true, err: require(cfg.DeepSeekAPIKey != "", "LLM_API_KEY/ANTHROPIC_API_KEY/DEEPSEEK_API_KEY 未配置"), detail: cfg.LLMProtocol + "/" + cfg.DeepSeekModel},
+		{name: "LLM", critical: true, err: llmCheck, detail: llmDetail},
 	}
 	engine := localocr.NewAppleVision(cfg.AppleVisionOCRPath, cfg.LocalOCRTimeout)
 	checks = append(checks, check{name: "Apple Vision OCR", err: engine.Available(), detail: cfg.AppleVisionOCRPath})

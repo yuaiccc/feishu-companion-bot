@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"crypto/md5"
+	"crypto/sha256"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -14,6 +16,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,10 +40,11 @@ import (
 	"feishu-companion-bot/internal/memory"
 	localocr "feishu-companion-bot/internal/ocr"
 	"feishu-companion-bot/internal/profile"
+	"feishu-companion-bot/internal/queue"
+	"feishu-companion-bot/internal/redisstore"
 	"feishu-companion-bot/internal/safety"
 	"feishu-companion-bot/internal/search"
 	"feishu-companion-bot/internal/state"
-	"feishu-companion-bot/internal/vision/sensenova"
 )
 
 //go:embed web/dist/*
@@ -48,6 +53,7 @@ var webAssets embed.FS
 var globalMemStore memory.MemoryStore
 var globalDocumentService *documents.Service
 var botIsland = island.Noop()
+var globalRedisStore *redisstore.Store
 
 // ---- Card builders (Feishu Card 2.0) ----
 
@@ -1348,7 +1354,11 @@ func buildChatMessages(prof *profile.Profile, mem memory.MemoryStore, currentCon
 // ---- Health card ----
 
 func buildHealthCard(cfg *config.Config, fs *feishu.Client, llmClient *llm.Client, mem memory.MemoryStore) map[string]interface{} {
-	h := health.NewChecker(
+	llmName := "DeepSeek"
+	if cfg.LLMBackend == "claude_code" {
+		llmName = "Claude Code"
+	}
+	h := health.NewCheckerNamed(llmName,
 		func(ctx stdctx.Context) error {
 			if fs == nil {
 				return fmt.Errorf("飞书客户端未初始化")
@@ -1455,7 +1465,7 @@ func webSearch(query string, cfg *config.Config) ([]search.Result, error) {
 		cfg.DeerFlowBackendDir,
 		cfg.DeerFlowPython,
 		cfg.DeerFlowGatewayURL,
-		cfg.OpenClawCLI,
+		cfg.ClaudeCodeCLI,
 	)
 	return searchClient.Search(stdctx.Background(), query)
 }
@@ -1538,6 +1548,15 @@ func alreadyProcessed(msgID string) bool {
 	return false
 }
 
+func forgetProcessed(msgID string) {
+	if msgID == "" {
+		return
+	}
+	processedMu.Lock()
+	delete(processedMsgIDs, msgID)
+	processedMu.Unlock()
+}
+
 // interpretMediaRequest uses the LLM to understand, in conversation context,
 // what images the user wants and whether they want all of them — resolving
 // follow-up references like "再/那张/全部" against recent messages. Returns
@@ -1593,12 +1612,14 @@ func sendOneMediaImage(ctx stdctx.Context, fs *feishu.Client, msg feishu.Message
 	}
 }
 
-func understandIncomingImage(ctx stdctx.Context, cfg *config.Config, fs *feishu.Client, msg feishu.Message, mem memory.MemoryStore) string {
+const feishuOCRCooldownKey = "feishu:ocr:cooldown"
+
+func understandIncomingImage(ctx stdctx.Context, cfg *config.Config, fs *feishu.Client, msg feishu.Message, mem memory.MemoryStore, redisFeatures *redisstore.Store) string {
 	if msg.ImageKey == "" {
 		log.Printf("[图片理解] 图片消息没有 image_key: message_id=%s", msg.MessageID)
 		return ""
 	}
-	image, err := fs.DownloadImage(ctx, msg.ImageKey)
+	image, err := fs.DownloadMessageImage(ctx, msg.MessageID, msg.ImageKey, 25*1024*1024)
 	if err != nil {
 		log.Printf("[图片理解] 下载飞书图片失败: %v", err)
 		return ""
@@ -1629,9 +1650,9 @@ func understandIncomingImage(ctx stdctx.Context, cfg *config.Config, fs *feishu.
 	}
 	resChan := make(chan understandResult, 2)
 
-	// 1. OCR chain: Apple Vision locally, then Feishu as a cross-platform fallback.
+	// 1. OCR chain: Feishu first, then Apple Vision as a local fallback.
 	go func() {
-		text, backend, err := recognizeImageText(ctx, cfg, fs, image)
+		text, backend, err := recognizeImageText(ctx, cfg, fs, image, redisFeatures)
 		if err != nil {
 			resChan <- understandResult{err: err}
 			return
@@ -1642,7 +1663,7 @@ func understandIncomingImage(ctx stdctx.Context, cfg *config.Config, fs *feishu.
 		resChan <- understandResult{ocr: text}
 	}()
 
-	// 2. 图片描述优先走本地 Qwen-VL，失败后才走 SenseNova 云端备用。
+	// 2. 图片描述只走本地 Ollama Qwen-VL，避免把图片发送到第三方云端。
 	go func() {
 		desc, backend, err := describeImageWithVision(ctx, cfg, image)
 		if err != nil {
@@ -1707,10 +1728,61 @@ func understandIncomingImage(ctx stdctx.Context, cfg *config.Config, fs *feishu.
 	return strings.Join(parts, "\n")
 }
 
-func recognizeImageText(ctx stdctx.Context, cfg *config.Config, fs *feishu.Client, image []byte) (string, string, error) {
+func recognizeImageText(ctx stdctx.Context, cfg *config.Config, fs *feishu.Client, image []byte, redisFeatures *redisstore.Store) (string, string, error) {
 	backend := strings.ToLower(strings.TrimSpace(cfg.LocalOCRBackend))
 	if backend == "" {
-		backend = "auto"
+		backend = "feishu"
+	}
+	if backend == "feishu" {
+		var feishuErr error
+		if cfg.FeishuOCREnabled {
+			blocked := false
+			if redisFeatures != nil {
+				var err error
+				blocked, err = redisFeatures.Exists(ctx, feishuOCRCooldownKey)
+				if err != nil {
+					log.Printf("[图片理解] 查询飞书 OCR 共享熔断状态失败: %v", err)
+				}
+			}
+			if !blocked {
+				texts, err := fs.RecognizeImageText(ctx, image, cfg.FeishuOCRCooldown)
+				if err == nil {
+					return strings.Join(texts, "\n"), "feishu", nil
+				}
+				feishuErr = fmt.Errorf("feishu OCR error: %w", err)
+				if redisFeatures != nil && feishu.IsRateLimitError(err) {
+					cooldown := cfg.FeishuOCRCooldown
+					if retryAfter, ok := feishu.RateLimitRetryAfter(err); ok {
+						cooldown = retryAfter
+					}
+					if markErr := redisFeatures.Mark(ctx, feishuOCRCooldownKey, cooldown); markErr != nil {
+						log.Printf("[图片理解] 写入飞书 OCR 共享熔断状态失败: %v", markErr)
+					}
+				}
+				log.Printf("[图片理解] 飞书 OCR 不可用，回退到 Apple Vision: %v", err)
+			} else {
+				feishuErr = fmt.Errorf("feishu OCR shared cooldown active")
+				log.Printf("[图片理解] 飞书 OCR 共享熔断中，直接回退到 Apple Vision")
+			}
+		}
+		if cfg.LocalOCREnabled {
+			engine := localocr.NewAppleVision(cfg.AppleVisionOCRPath, cfg.LocalOCRTimeout)
+			result, err := engine.RecognizeBytes(ctx, image)
+			if err == nil && result.Text != "" {
+				return result.Text, fmt.Sprintf("apple_vision/%dms", result.ElapsedMS), nil
+			}
+			if err != nil {
+				log.Printf("[图片理解] Apple Vision OCR 回退失败: %v", err)
+			}
+			if feishuErr != nil {
+				return "", "feishu", feishuErr
+			}
+			return "", "apple_vision", err
+		}
+		if feishuErr != nil {
+			return "", "feishu", feishuErr
+		}
+		return "", "disabled", nil
 	}
 	if cfg.LocalOCREnabled && backend != "feishu" {
 		engine := localocr.NewAppleVision(cfg.AppleVisionOCRPath, cfg.LocalOCRTimeout)
@@ -1786,30 +1858,186 @@ func describeImageWithOllama(ctx stdctx.Context, cfg *config.Config, image []byt
 }
 
 func describeImageWithVision(ctx stdctx.Context, cfg *config.Config, image []byte) (string, string, error) {
-	if cfg.LocalVisionEnabled && cfg.OllamaVisionModel != "" {
-		desc, err := describeImageWithOllama(ctx, cfg, image)
-		if err == nil && strings.TrimSpace(desc) != "" {
-			return desc, "ollama/" + cfg.OllamaVisionModel, nil
-		}
-		if err != nil {
-			log.Printf("[图片理解] Ollama Vision 不可用，尝试 SenseNova 备用: %v", err)
-		}
+	if !cfg.LocalVisionEnabled {
+		return "", "", nil
 	}
-	if cfg.SenseNovaVisionEnabled {
-		client := sensenova.NewClient(cfg.SenseNovaAPIKey, cfg.SenseNovaBaseURL, cfg.SenseNovaVisionModel, cfg.SenseNovaTimeout)
-		desc, err := client.DescribeImage(ctx, image)
-		if err == nil && strings.TrimSpace(desc) != "" {
-			return desc, "sensenova/" + cfg.SenseNovaVisionModel, nil
-		}
-		if err != nil {
-			return "", "", fmt.Errorf("sensenova vision error: %w", err)
-		}
+	if strings.TrimSpace(cfg.OllamaVisionModel) == "" {
+		return "", "", fmt.Errorf("ollama vision model is not configured")
 	}
-	return "", "", fmt.Errorf("no vision backend is available")
+	desc, err := describeImageWithOllama(ctx, cfg, image)
+	if err != nil {
+		return "", "", fmt.Errorf("ollama vision error: %w", err)
+	}
+	if strings.TrimSpace(desc) == "" {
+		return "", "", fmt.Errorf("ollama vision returned an empty description")
+	}
+	return desc, "ollama/" + cfg.OllamaVisionModel, nil
 }
 
 func main() {
+	digestNow := flag.Bool("digest-now", false, "运行一次每日 GitHub 动态日报后退出（用于手动触发）")
+	includeSent := flag.Bool("include-sent", false, "日报跳过已通过 st.HasSent 标记的事件；设此 flag 可旁路去重（仅用于手动调试）")
+	printCard := flag.Bool("print-card", false, "仅打印生成的卡片 JSON 到 stdout,不发送（与 --digest-now 配合用于调试）")
+	testMd := flag.Bool("test-md", false, "发一张最简 markdown 卡片用于测试 SendCard 路径（不涉及 table）")
+	flag.Parse()
+	if *digestNow {
+		runDigestNow(*includeSent, *printCard)
+		return
+	}
+	if *testMd {
+		runTestMarkdown()
+		return
+	}
 	runBotMode()
+}
+
+func runTestMarkdown() {
+	cfg := config.Load()
+	fsClient := feishu.NewClient(cfg.FeishuAppID, cfg.FeishuAppSecret, cfg.FeishuBotOpenID)
+	card := map[string]interface{}{
+		"msg_type": "interactive",
+		"card": map[string]interface{}{
+			"schema": "2.0",
+			"header": map[string]interface{}{
+				"title":    map[string]string{"tag": "plain_text", "content": "SendCard 路径测试"},
+				"template": "blue",
+			},
+			"body": map[string]interface{}{
+				"elements": []interface{}{
+					map[string]interface{}{"tag": "markdown", "content": "hello from bot — 路径通"},
+				},
+			},
+		},
+	}
+	ctx, cancel := stdctx.WithCancel(stdctx.Background())
+	defer cancel()
+	id, err := fsClient.SendCard(ctx, card, cfg.FeishuChatID)
+	log.Printf("SendCard test md: id=%s err=%v", id, err)
+
+	// 同时测 SendText 看基础路径
+	tid, terr := fsClient.SendText(ctx, "SendText 路径测试", cfg.FeishuChatID)
+	log.Printf("SendText: id=%s err=%v", tid, terr)
+}
+
+func openRedisFeatures(cfg *config.Config) *redisstore.Store {
+	if cfg == nil || !cfg.RedisFeaturesEnabled {
+		return nil
+	}
+	store, err := redisstore.New(cfg.RedisURL)
+	if err != nil {
+		log.Printf("[Redis] 初始化缓存/幂等/锁失败，继续使用本地状态: %v", err)
+		return nil
+	}
+	ctx, cancel := stdctx.WithTimeout(stdctx.Background(), 5*time.Second)
+	err = store.Ping(ctx)
+	cancel()
+	if err != nil {
+		log.Printf("[Redis] 缓存/幂等/锁不可用，继续使用本地状态: %v", err)
+		_ = store.Close()
+		return nil
+	}
+	log.Printf("[Redis] 缓存/幂等/分布式锁已启用: cache=%s", cfg.RedisURL)
+	return store
+}
+
+func configureGitHubCache(gh *github.Client, cfg *config.Config, store *redisstore.Store) {
+	if gh == nil || cfg == nil || store == nil {
+		return
+	}
+	gh.SetCache(store, cfg.RedisCacheTTL, 12*time.Hour)
+}
+
+// runDigestNow 执行一次日报然后退出。不启动 WebSocket、不起其他 goroutine,
+// 适用于脚本化触发或日常调试。
+// includeSent=true 时旁路 SentEvents 去重,用于手动重放历史事件做演示 / 验证。
+// printCard=true 时把生成的卡片 JSON 打到 stdout 后跳过发送,用于排查 schema 错误。
+func runDigestNow(includeSent, printCard bool) {
+	cfg := config.Load()
+	if cfg.DryRun {
+		fmt.Println("DRY RUN 模式 — 只打印，不真正发送飞书消息")
+	}
+
+	prof := loadProfile(cfg)
+
+	redisFeatures := openRedisFeatures(cfg)
+	if redisFeatures != nil {
+		defer func() { _ = redisFeatures.Close() }()
+	}
+	ghClient := github.NewClient(cfg.GitHubUsername, cfg.GitHubToken)
+	configureGitHubCache(ghClient, cfg, redisFeatures)
+	fsClient := feishu.NewClient(cfg.FeishuAppID, cfg.FeishuAppSecret, cfg.FeishuBotOpenID)
+	fsClient.SetOwnerOpenID(cfg.FeishuOwnerOpenID)
+	fsClient.SetTargetOpenID(cfg.FeishuTargetOpenID)
+
+	ghState, err := state.Load("memory_data", cfg.ProfileID)
+	if err != nil {
+		log.Printf("初始化 GitHub 状态失败: %v", err)
+	}
+
+	ctx, cancel := stdctx.WithCancel(stdctx.Background())
+	defer cancel()
+
+	log.Printf("[GitHub] 手动触发每日日报: time=%s window=%dh chat=%s profile=%s include_sent=%t print_card=%t",
+		cfg.GitHubDailyDigestTime, cfg.GitHubDailyDigestWindowHours, cfg.FeishuChatID, cfg.ProfileID, includeSent, printCard)
+	if printCard {
+		runDailyDigestPrint(ctx, cfg, ghClient, ghState, includeSent)
+		return
+	}
+	if err := runDailyDigest(ctx, cfg, ghClient, fsClient, ghState, prof, includeSent, redisFeatures); err != nil {
+		log.Printf("[GitHub] 手动日报失败: %v", err)
+	}
+}
+
+// runDailyDigestPrint 与 runDailyDigest 类似但只把生成的卡片 JSON 打到 stdout,
+// 用于排查飞书 schema 错误。includeSent=true 时旁路 HasSent 去重。
+func runDailyDigestPrint(ctx stdctx.Context, cfg *config.Config, gh *github.Client, st *state.State, includeSent bool) {
+	if st == nil {
+		log.Println("[GitHub] 状态未初始化,无法跑 print 流程")
+		return
+	}
+	events, err := gh.FetchEvents(ctx)
+	if err != nil {
+		log.Printf("获取 GitHub 事件失败: %v", err)
+		return
+	}
+	window := cfg.GitHubDailyDigestWindowHours
+	if window <= 0 {
+		window = 24
+	}
+	cutoff := time.Now().UTC().Add(-time.Duration(window) * time.Hour)
+	for _, repo := range cfg.GitHubPrivateRepos {
+		commits, err := gh.FetchPrivateCommitsSince(ctx, repo, cutoff)
+		if err != nil {
+			continue
+		}
+		events = append(events, commits...)
+	}
+	github.SortByCreatedAt(events)
+	events = github.DedupEvents(events)
+	var newEvents []github.Event
+	for _, e := range events {
+		if !eventInWindow(e, cutoff) {
+			continue
+		}
+		if includeSent || !st.HasSent(e.ID) {
+			newEvents = append(newEvents, e)
+		}
+	}
+	if len(newEvents) == 0 {
+		log.Printf("[GitHub] print 模式: 过去 %dh 内无新事件", window)
+		return
+	}
+	sortAscendingByCreatedAt(newEvents)
+	var activities []github.Activity
+	for _, e := range newEvents {
+		activities = append(activities, github.ParseActivity(e))
+	}
+	card := buildDailyDigestCard(activities)
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(card); err != nil {
+		log.Printf("打印卡片失败: %v", err)
+	}
 }
 
 func runBotMode() {
@@ -1875,16 +2103,82 @@ func runBotMode() {
 		go startHTTPServer(webPort, memStore)
 	}
 
-	llmClient := llm.NewClientWithProtocol(cfg.DeepSeekAPIKey, cfg.DeepSeekBaseURL, cfg.DeepSeekModel, cfg.LLMProtocol)
+	var llmClient *llm.Client
+	if strings.EqualFold(cfg.LLMBackend, "claude_code") {
+		llmClient = llm.NewClaudeCodeClient(cfg.ClaudeCodeCLI)
+		log.Printf("[LLM] 已启用本机 Claude Code harness: cli=%s", cfg.ClaudeCodeCLI)
+	} else {
+		llmClient = llm.NewClientWithProtocol(cfg.DeepSeekAPIKey, cfg.DeepSeekBaseURL, cfg.DeepSeekModel, cfg.LLMProtocol)
+	}
+	if cfg.ExternalSearchEnabled {
+		log.Printf("[外部搜索] 已启用: backend=%s claude_cli=%s", cfg.ExternalSearchBackend, cfg.ClaudeCodeCLI)
+	}
 	fsClient := feishu.NewClient(cfg.FeishuAppID, cfg.FeishuAppSecret, cfg.FeishuBotOpenID)
 	fsClient.SetOwnerOpenID(cfg.FeishuOwnerOpenID)
 	fsClient.SetTargetOpenID(cfg.FeishuTargetOpenID)
+	redisFeatures := openRedisFeatures(cfg)
+	globalRedisStore = redisFeatures
+	defer func() {
+		globalRedisStore = nil
+		if redisFeatures != nil {
+			_ = redisFeatures.Close()
+		}
+	}()
 	ghClient := github.NewClient(cfg.GitHubUsername, cfg.GitHubToken)
+	configureGitHubCache(ghClient, cfg, redisFeatures)
 
 	// Load persistent state for GitHub polling idempotency
 	ghState, err := state.Load("memory_data", cfg.ProfileID)
 	if err != nil {
 		log.Printf("初始化 GitHub 状态失败: %v", err)
+	}
+
+	var digestQueue *queue.Queue
+	if cfg.RedisQueueEnabled {
+		digestQueue, err = queue.New(cfg.RedisURL, cfg.RedisStream, cfg.RedisGroup, cfg.RedisConsumer)
+		if err != nil {
+			log.Printf("[Redis] 初始化日报队列失败，回退直接执行: %v", err)
+			digestQueue = nil
+		} else {
+			redisCtx, redisCancel := stdctx.WithTimeout(stdctx.Background(), 5*time.Second)
+			err = digestQueue.Ping(redisCtx)
+			if err == nil {
+				err = digestQueue.EnsureGroup(redisCtx)
+			}
+			redisCancel()
+			if err != nil {
+				log.Printf("[Redis] 日报队列不可用，回退直接执行: %v", err)
+				_ = digestQueue.Close()
+				digestQueue = nil
+			} else {
+				log.Printf("[Redis] 日报队列已连接: stream=%s group=%s consumer=%s", cfg.RedisStream, cfg.RedisGroup, cfg.RedisConsumer)
+				defer func() { _ = digestQueue.Close() }()
+			}
+		}
+	}
+
+	var messageQueue *queue.Queue
+	if cfg.RedisQueueEnabled {
+		messageQueue, err = queue.New(cfg.RedisURL, cfg.RedisMessageStream, cfg.RedisMessageGroup, cfg.RedisMessageConsumer)
+		if err != nil {
+			log.Printf("[Redis] 初始化飞书消息队列失败，回退本地工作池: %v", err)
+			messageQueue = nil
+		} else {
+			redisCtx, redisCancel := stdctx.WithTimeout(stdctx.Background(), 5*time.Second)
+			err = messageQueue.Ping(redisCtx)
+			if err == nil {
+				err = messageQueue.EnsureGroup(redisCtx)
+			}
+			redisCancel()
+			if err != nil {
+				log.Printf("[Redis] 飞书消息队列不可用，回退本地工作池: %v", err)
+				_ = messageQueue.Close()
+				messageQueue = nil
+			} else {
+				log.Printf("[Redis] 飞书消息队列已连接: stream=%s group=%s consumer=%s", cfg.RedisMessageStream, cfg.RedisMessageGroup, cfg.RedisMessageConsumer)
+				defer func() { _ = messageQueue.Close() }()
+			}
+		}
 	}
 
 	ctx, cancel := stdctx.WithCancel(stdctx.Background())
@@ -1907,9 +2201,33 @@ func runBotMode() {
 		cancel()
 	}()
 
-	// Start GitHub polling
-	log.Printf("[GitHub] 近实时轮询已启动: interval=%s project_agent=%t open_code_review=%t", cfg.PollInterval, cfg.GitHubProjectAgentEnabled, cfg.GitHubOpenCodeReviewEnabled)
-	go githubPollLoop(ctx, cfg, ghClient, fsClient, llmClient, ghState, prof)
+	// Start GitHub daily digest
+	log.Printf("[GitHub] 每日日报已启动: 触发时间=%s 窗口=%dh project_agent=%t open_code_review=%t",
+		cfg.GitHubDailyDigestTime, cfg.GitHubDailyDigestWindowHours, cfg.GitHubProjectAgentEnabled, cfg.GitHubOpenCodeReviewEnabled)
+	if digestQueue != nil {
+		go githubDailyDigestQueueLoop(ctx, cfg, ghClient, fsClient, ghState, prof, digestQueue, redisFeatures)
+	} else {
+		go githubDailyDigestLoop(ctx, cfg, ghClient, fsClient, llmClient, ghState, prof, redisFeatures)
+	}
+	var localMessageJobs chan feishu.Message
+	if messageQueue != nil {
+		go feishuMessageQueueLoop(ctx, cfg, prof, memStore, ghState, llmClient, fsClient, messageQueue)
+	} else {
+		localMessageJobs = make(chan feishu.Message, 64)
+		for i := 0; i < 4; i++ {
+			go func() {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case msg := <-localMessageJobs:
+						onMessageReceived(ctx, cfg, prof, memStore, ghState, llmClient, fsClient, msg)
+					}
+				}
+			}()
+		}
+		log.Println("[消息] Redis 不可用，已启用 4 个本地消息工作线程")
+	}
 	if cfg.LoveNoteEnabled && ghState != nil {
 		loveNotes := lovenote.New(cfg, llmClient, ghState, prof)
 		interval := cfg.LoveNoteCheckInterval
@@ -1945,7 +2263,32 @@ func runBotMode() {
 	// Start Feishu listener
 	handlers := feishu.Handlers{
 		OnMessage: func(msg feishu.Message) {
-			onMessageReceived(ctx, cfg, prof, memStore, ghState, llmClient, fsClient, msg)
+			if messageQueue != nil {
+				payload, marshalErr := json.Marshal(msg)
+				if marshalErr != nil {
+					log.Printf("[消息] 序列化失败，回退本地处理: %v", marshalErr)
+					go onMessageReceived(ctx, cfg, prof, memStore, ghState, llmClient, fsClient, msg)
+					return
+				}
+				jobID := feishuMessageJobID(msg)
+				queued, enqueueErr := messageQueue.EnqueueOnce(ctx, queue.Job{
+					ID: jobID, Kind: feishuMessageJobKind, Payload: string(payload),
+					ScheduledAt: time.Now().UTC().Format(time.RFC3339),
+				})
+				if enqueueErr != nil {
+					log.Printf("[消息] Redis 入队失败，回退本地处理: %v", enqueueErr)
+					go onMessageReceived(ctx, cfg, prof, memStore, ghState, llmClient, fsClient, msg)
+				} else if !queued {
+					log.Printf("[消息] 跳过重复入队: job=%s", jobID)
+				}
+				return
+			}
+			select {
+			case localMessageJobs <- msg:
+			default:
+				log.Printf("[消息] 本地工作池已满，临时异步处理: message_id=%s", msg.MessageID)
+				go onMessageReceived(ctx, cfg, prof, memStore, ghState, llmClient, fsClient, msg)
+			}
 		},
 		OnPassiveMsg: func(msg feishu.Message) {
 			convoState.UpdateMessage(msg, audienceForSender(cfg, prof, msg))
@@ -2052,27 +2395,472 @@ func defaultProfile(id string) *profile.Profile {
 	}
 }
 
-// ---- GitHub polling loop ----
+// ---- GitHub daily digest ----
+//
 
-type githubTextSender interface {
+type githubSender interface {
 	SendText(ctx stdctx.Context, text, chatID string) (string, error)
+	SendCard(ctx stdctx.Context, card map[string]interface{}, chatID string) (string, error)
 }
 
-func githubPollLoop(ctx stdctx.Context, cfg *config.Config, gh *github.Client, fs githubTextSender, llmClient *llm.Client, st *state.State, prof *profile.Profile) {
-	ticker := time.NewTicker(cfg.PollInterval)
-	defer ticker.Stop()
+// githubDailyDigestLoop runs once per day at GitHubDailyDigestTime (local CST,
+// UTC+8) and posts a table-formatted card summarising the day's activity.
+// It blocks until ctx is cancelled.
+func githubDailyDigestLoop(ctx stdctx.Context, cfg *config.Config, gh *github.Client, fs githubSender, llmClient *llm.Client, st *state.State, prof *profile.Profile, redisFeatures *redisstore.Store) {
+	if strings.TrimSpace(cfg.GitHubDailyDigestTime) == "" {
+		log.Println("[GitHub] GITHUB_DAILY_DIGEST_TIME 为空，日报已禁用")
+		return
+	}
+	// If the bot was started after today's scheduled time, run the missed
+	// digest immediately instead of silently waiting until tomorrow.
+	if digestDueNow(time.Now(), cfg.GitHubDailyDigestTime) {
+		go func() {
+			if err := runDailyDigest(ctx, cfg, gh, fs, st, prof, false, redisFeatures); err != nil {
+				log.Printf("[GitHub] 启动补偿日报失败: %v", err)
+			}
+		}()
+	}
+	delay := nextDigestDelay(time.Now(), cfg.GitHubDailyDigestTime)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			checkGitHub(ctx, cfg, gh, fs, llmClient, st, prof)
+		case <-timer.C:
+			if err := runDailyDigest(ctx, cfg, gh, fs, st, prof, false, redisFeatures); err != nil {
+				log.Printf("[GitHub] 今日日报失败: %v", err)
+			}
+			// schedule next run 24h later; on the very next loop iteration we
+			// re-align to the next HH:MM in case the previous run slipped.
+			timer.Reset(nextDigestDelay(time.Now(), cfg.GitHubDailyDigestTime))
 		}
 	}
 }
 
-func checkGitHub(ctx stdctx.Context, cfg *config.Config, gh *github.Client, fs githubTextSender, llmClient *llm.Client, st *state.State, prof *profile.Profile) {
+const githubDigestJobKind = "github_daily_digest"
+const feishuMessageJobKind = "feishu_message"
+
+func feishuMessageJobID(msg feishu.Message) string {
+	if strings.TrimSpace(msg.MessageID) != "" {
+		return "feishu-message:" + msg.MessageID
+	}
+	// Some event payloads do not include message_id. A deterministic fallback
+	// still fences identical redeliveries within the queue TTL.
+	fingerprint := fmt.Sprintf("%s|%s|%s|%s|%s", msg.ChatID, msg.Sender, msg.Time, msg.MsgType, msg.Content)
+	return "feishu-message:anon:" + fmt.Sprintf("%x", sha256.Sum256([]byte(fingerprint)))
+}
+
+// feishuMessageQueueLoop processes inbound messages outside the WebSocket
+// callback. The callback can therefore return immediately after enqueueing,
+// while Redis keeps the event durable across a bot restart.
+func feishuMessageQueueLoop(ctx stdctx.Context, cfg *config.Config, prof *profile.Profile, mem memory.MemoryStore, projectMemory github.ProjectMemoryStore, llmClient *llm.Client, fs *feishu.Client, q *queue.Queue) {
+	for {
+		err := q.Consume(ctx, func(jobCtx stdctx.Context, job queue.Job) error {
+			if job.Kind != feishuMessageJobKind {
+				return fmt.Errorf("unsupported queue job kind %q", job.Kind)
+			}
+			var msg feishu.Message
+			if err := json.Unmarshal([]byte(job.Payload), &msg); err != nil {
+				return fmt.Errorf("decode feishu message payload: %w", err)
+			}
+			return onMessageReceived(jobCtx, cfg, prof, mem, projectMemory, llmClient, fs, msg)
+		}, func(job queue.Job, err error) {
+			log.Printf("[Redis] 飞书消息任务失败，等待重试或进入死信: job=%s err=%v", job.ID, err)
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		log.Printf("[Redis] 飞书消息消费者断开，10 秒后重试: %v", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+// githubDailyDigestQueueLoop separates scheduling from execution. The
+// scheduler only creates an idempotent Redis Stream job; the consumer ACKs it
+// only after the digest handler succeeds.
+func githubDailyDigestQueueLoop(ctx stdctx.Context, cfg *config.Config, gh *github.Client, fs githubSender, st *state.State, prof *profile.Profile, q *queue.Queue, redisFeatures *redisstore.Store) {
+	if strings.TrimSpace(cfg.GitHubDailyDigestTime) == "" {
+		log.Println("[GitHub] GITHUB_DAILY_DIGEST_TIME 为空，日报已禁用")
+		return
+	}
+	go func() {
+		for {
+			err := q.Consume(ctx, func(jobCtx stdctx.Context, job queue.Job) error {
+				if job.Kind != githubDigestJobKind {
+					return fmt.Errorf("unsupported queue job kind %q", job.Kind)
+				}
+				jobCfg := *cfg
+				if job.WindowHours > 0 {
+					jobCfg.GitHubDailyDigestWindowHours = job.WindowHours
+				}
+				return runDailyDigest(jobCtx, &jobCfg, gh, fs, st, prof, false, redisFeatures)
+			}, func(job queue.Job, err error) {
+				log.Printf("[Redis] 日报任务失败，等待重试: job=%s err=%v", job.ID, err)
+			})
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("[Redis] 日报消费者断开，10 秒后重试: %v", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}()
+	if digestDueNow(time.Now(), cfg.GitHubDailyDigestTime) {
+		enqueueDailyDigestJob(ctx, cfg, q, time.Now())
+	}
+
+	delay := nextDigestDelay(time.Now(), cfg.GitHubDailyDigestTime)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-timer.C:
+			enqueueDailyDigestJob(ctx, cfg, q, now)
+			timer.Reset(nextDigestDelay(time.Now(), cfg.GitHubDailyDigestTime))
+		}
+	}
+}
+
+func enqueueDailyDigestJob(ctx stdctx.Context, cfg *config.Config, q *queue.Queue, now time.Time) {
+	cst := now.In(time.FixedZone("CST", 8*3600))
+	jobID := fmt.Sprintf("github-digest:%s:%s", cfg.ProfileID, cst.Format("2006-01-02"))
+	queued, err := q.EnqueueOnce(ctx, queue.Job{
+		ID: jobID, Kind: githubDigestJobKind,
+		ScheduledAt: cst.Format(time.RFC3339), WindowHours: cfg.GitHubDailyDigestWindowHours,
+	})
+	if err != nil {
+		log.Printf("[Redis] 日报任务入队失败: %v", err)
+	} else if queued {
+		log.Printf("[Redis] 日报任务已入队: job=%s", jobID)
+	} else {
+		log.Printf("[Redis] 日报任务已存在，跳过重复入队: job=%s", jobID)
+	}
+}
+
+func digestDueNow(now time.Time, targetHHMM string) bool {
+	cst := time.FixedZone("CST", 8*3600)
+	target, err := time.ParseInLocation("15:04", targetHHMM, cst)
+	if err != nil {
+		return false
+	}
+	nowCST := now.In(cst)
+	today := time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(), target.Hour(), target.Minute(), 0, 0, cst)
+	return !nowCST.Before(today)
+}
+
+// nextDigestDelay returns the duration from `now` to the next occurrence of
+// `targetHHMM` (formatted "HH:MM") in CST (UTC+8). If the target time has
+// already passed today, it returns the duration until the same time tomorrow.
+// If the input is malformed, it falls back to 1h to avoid tight spin-loops.
+func nextDigestDelay(now time.Time, targetHHMM string) time.Duration {
+	cst := time.FixedZone("CST", 8*3600)
+	t, err := time.ParseInLocation("15:04", targetHHMM, now.In(cst).Location())
+	if err != nil {
+		log.Printf("[GitHub] 解析 GITHUB_DAILY_DIGEST_TIME=%q 失败,兜底为 1h 后触发: %v", targetHHMM, err)
+		return time.Hour
+	}
+	nowCST := now.In(cst)
+	next := time.Date(nowCST.Year(), nowCST.Month(), nowCST.Day(),
+		t.Hour(), t.Minute(), 0, 0, cst)
+	if !next.After(nowCST) {
+		next = next.Add(24 * time.Hour)
+	}
+	return next.Sub(nowCST)
+}
+
+// runDailyDigest performs a single pass: fetch events, filter to the
+// configured window, dedup, build a table card, and send. Empty days are
+// logged and skipped.
+// includeSent=true skips the SentEvents dedup filter — used for manual
+// re-runs where the caller wants to re-summarise a day regardless of
+// whether events were already pushed.
+func runDailyDigest(ctx stdctx.Context, cfg *config.Config, gh *github.Client, fs githubSender, st *state.State, prof *profile.Profile, includeSent bool, redisFeatures *redisstore.Store) error {
+	if st == nil {
+		log.Println("[GitHub] 状态未初始化,跳过今日日报,避免重复推送")
+		return nil
+	}
+	if redisFeatures != nil {
+		profileID := strings.TrimSpace(cfg.ProfileID)
+		if profileID == "" {
+			profileID = "default"
+		}
+		lockKey := "github:digest:lock:" + profileID
+		lock, acquired, err := redisFeatures.TryLock(ctx, lockKey, cfg.RedisLockTTL)
+		if err != nil {
+			return fmt.Errorf("acquire daily digest lock: %w", err)
+		}
+		if !acquired {
+			log.Printf("[Redis] 日报锁已被其他实例持有，跳过本次执行: key=%s", lockKey)
+			return nil
+		}
+		defer func() {
+			if err := lock.Release(stdctx.Background()); err != nil {
+				log.Printf("[Redis] 释放日报锁失败: key=%s err=%v", lockKey, err)
+			}
+		}()
+	}
+
+	events, err := gh.FetchEvents(ctx)
+	if err != nil {
+		log.Printf("获取 GitHub 事件失败: %v", err)
+		return err
+	}
+	window := cfg.GitHubDailyDigestWindowHours
+	if window <= 0 {
+		window = 24
+	}
+	cutoff := time.Now().UTC().Add(-time.Duration(window) * time.Hour)
+	for _, repo := range cfg.GitHubPrivateRepos {
+		commits, err := gh.FetchPrivateCommitsSince(ctx, repo, cutoff)
+		if err != nil {
+			log.Printf("获取 private 仓库 %s 失败: %v", repo, err)
+			continue
+		}
+		events = append(events, commits...)
+	}
+	github.SortByCreatedAt(events)
+	events = github.DedupEvents(events)
+
+	var newEvents []github.Event
+	for _, e := range events {
+		if !eventInWindow(e, cutoff) {
+			continue
+		}
+		if includeSent || !st.HasSent(e.ID) {
+			if !includeSent && redisFeatures != nil && e.ID != "" {
+				alreadySent, err := redisFeatures.Exists(ctx, githubDigestSentKey(cfg.ProfileID, e.ID))
+				if err != nil {
+					return fmt.Errorf("check Redis event idempotency for %s: %w", e.ID, err)
+				}
+				if alreadySent {
+					continue
+				}
+			}
+			newEvents = append(newEvents, e)
+		}
+	}
+
+	if len(newEvents) == 0 {
+		log.Printf("[GitHub] 过去 %dh 内无新动态,今日日报跳过", window)
+		return nil
+	}
+
+	// Report convention: ascending by time (earliest first), opposite of the
+	// real-time push which is newest-first.
+	sortAscendingByCreatedAt(newEvents)
+
+	var activities []github.Activity
+	for _, e := range newEvents {
+		activities = append(activities, github.ParseActivity(e))
+	}
+
+	card := buildDailyDigestCard(activities)
+	if _, err := fs.SendCard(ctx, card, cfg.FeishuChatID); err != nil {
+		log.Printf("发送 GitHub 每日日报失败: %v", err)
+		return err
+	}
+	if redisFeatures != nil && !includeSent {
+		for _, event := range newEvents {
+			if event.ID == "" {
+				continue
+			}
+			if err := redisFeatures.Mark(ctx, githubDigestSentKey(cfg.ProfileID, event.ID), cfg.RedisIdempotencyTTL); err != nil {
+				log.Printf("[Redis] 标记事件幂等状态失败: event=%s err=%v", event.ID, err)
+			}
+		}
+	}
+	markGitHubEventsHandled(st, newEvents)
+	log.Printf("[GitHub] 今日日报已发送: %d 条动态", len(activities))
+	return nil
+}
+
+func githubDigestSentKey(profileID, eventID string) string {
+	profileID = strings.TrimSpace(profileID)
+	if profileID == "" {
+		profileID = "default"
+	}
+	return "github:digest:sent:" + profileID + ":" + eventID
+}
+
+// eventInWindow returns true if the event's RFC3339 CreatedAt is at or after
+// the cutoff (UTC). Events that fail to parse are conservatively considered
+// "in window" so old but still-pending events are not silently dropped.
+func eventInWindow(e github.Event, cutoff time.Time) bool {
+	if e.CreatedAt == "" {
+		return true
+	}
+	t, err := time.Parse(time.RFC3339, e.CreatedAt)
+	if err != nil {
+		return true
+	}
+	return !t.UTC().Before(cutoff)
+}
+
+// sortAscendingByCreatedAt orders events chronologically (earliest first).
+// Activity.CreatedAt is RFC3339 so lexicographic order matches time order.
+func sortAscendingByCreatedAt(events []github.Event) {
+	sort.SliceStable(events, func(i, j int) bool {
+		return events[i].CreatedAt < events[j].CreatedAt
+	})
+}
+
+// buildDailyDigestCard composes the full interactive card body for the daily
+// digest. The card header carries the date and total count; the body holds
+// the activity table followed by a 24-hour distribution bar chart. The
+// chart gives a quick at-a-glance sense of *when* the activity happened, so
+// readers can spot bursty pushes vs. quiet afternoons without scanning the
+// full row list.
+func buildDailyDigestCard(activities []github.Activity) map[string]interface{} {
+	cst := time.FixedZone("CST", 8*3600)
+	headerDate := time.Now().In(cst).Format("01-02")
+	header := fmt.Sprintf("GitHub 今日动态 · %s · 共 %d 条", headerDate, len(activities))
+	tableEl := buildDailyDigestTable(activities)
+	chartEl := buildHourlyDistributionChart(activities)
+	return buildCard(header, "blue", []interface{}{tableEl, chartEl})
+}
+
+// buildHourlyDistributionChart returns a `tag: "chart"` element with a
+// 24-bucket VChart bar chart: x-axis is "00".."23" (local hours), y-axis is
+// the count of activities in that hour. Hours with zero activity are
+// included as 0 so the x-axis is always the full 24 — otherwise VChart drops
+// them and the visual becomes confusing.
+//
+// The VChart spec lives inside `chart_spec`. We keep the spec minimal (no
+// `seriesField`, single `xField` string) so the chart renders on the
+// broadest range of Feishu client versions (7.16+ per the official docs).
+func buildHourlyDistributionChart(activities []github.Activity) map[string]interface{} {
+	counts := make([]int, 24)
+	for _, a := range activities {
+		hour := hourFromMDHM(a.CreatedAt)
+		if hour < 0 || hour > 23 {
+			continue
+		}
+		counts[hour]++
+	}
+	values := make([]map[string]interface{}, 0, 24)
+	for h := 0; h < 24; h++ {
+		values = append(values, map[string]interface{}{
+			"hour":  fmt.Sprintf("%02d", h),
+			"count": counts[h],
+		})
+	}
+	return map[string]interface{}{
+		"tag": "chart",
+		"chart_spec": map[string]interface{}{
+			"type": "bar",
+			"data": map[string]interface{}{
+				"values": values,
+			},
+			"xField": "hour",
+			"yField": "count",
+		},
+	}
+}
+
+// hourFromMDHM extracts the 0–23 hour from a `"MM-DD HH:MM"` timestamp
+// (the format produced by github.ParseActivity for Activity.CreatedAt).
+// Returns -1 if the input is malformed.
+func hourFromMDHM(s string) int {
+	// The "HH:MM" suffix always lives after a space (or 'T' if RFC3339 leaks
+	// through). Pull the last 5 chars and parse the first two as an int.
+	idx := -1
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == ' ' || s[i] == 'T' {
+			idx = i + 1
+			break
+		}
+	}
+	if idx < 0 || idx+5 > len(s) || s[idx+2] != ':' {
+		return -1
+	}
+	h, err := strconv.Atoi(s[idx : idx+2])
+	if err != nil {
+		return -1
+	}
+	return h
+}
+
+// buildDailyDigestTable returns the `tag: "table"` element for the given
+// activities. The table has three columns (time / repo / summary) and uses
+// `page_size: 10` so Feishu paginates long days automatically.
+//
+// We intentionally keep the schema minimal: only fields Feishu definitely
+// accepts (no header_style / freeze_first_column / horizontal_align). Tests
+// showed richer schemas triggered "parse card json err" on this tenant.
+// buildDailyDigestTable returns the `tag: "table"` element for the given
+// activities. The table has three columns (time / repo / summary) and uses
+// `page_size: 10` so Feishu paginates long days automatically.
+//
+// Feishu's table schema requires rows to be FLAT {column_name: value} maps
+// where the value is a bare string (for text columns). The {type, content}
+// cell wrapper used elsewhere in Feishu cards does NOT apply here — it
+// produces "parse card json err" (error 200621). See:
+// https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/card-json-v2-components/content-components/table
+func buildDailyDigestTable(activities []github.Activity) map[string]interface{} {
+	rows := make([]map[string]interface{}, 0, len(activities))
+	for _, a := range activities {
+		timeStr := hhmmFromMDHM(a.CreatedAt)
+		repo := a.Repo
+		summary := a.ProjectSummary
+		if summary == "" {
+			summary = a.Text
+		}
+		if summary == "" {
+			summary = "—"
+		}
+		rows = append(rows, map[string]interface{}{
+			"time":    timeStr,
+			"repo":    repo,
+			"summary": summary,
+		})
+	}
+	return map[string]interface{}{
+		"tag":       "table",
+		"page_size": 10,
+		"columns": []interface{}{
+			map[string]interface{}{"name": "time", "display_name": "时间", "data_type": "text"},
+			map[string]interface{}{"name": "repo", "display_name": "仓库", "data_type": "text"},
+			map[string]interface{}{"name": "summary", "display_name": "摘要", "data_type": "text"},
+		},
+		"rows": rows,
+	}
+}
+
+// hhmmFromMDHM extracts the HH:MM portion from a `"MM-DD HH:MM"` timestamp
+// (the format produced by github.ParseActivity for Activity.CreatedAt). Falls
+// back to the last 5 chars of the input, or "—".
+func hhmmFromMDHM(s string) string {
+	if s == "" {
+		return "—"
+	}
+	// Try to find a "HH:MM" suffix after a separator.
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == ' ' || s[i] == 'T' {
+			cand := s[i+1:]
+			if len(cand) >= 5 && cand[2] == ':' {
+				return cand[:5]
+			}
+			break
+		}
+	}
+	if len(s) >= 5 && s[len(s)-3] == ':' {
+		return s[len(s)-5:]
+	}
+	return s
+}
+
+func checkGitHub(ctx stdctx.Context, cfg *config.Config, gh *github.Client, fs githubSender, llmClient *llm.Client, st *state.State, prof *profile.Profile) {
 	if st == nil {
 		log.Println("[GitHub] 状态未初始化，跳过本轮检查，避免重复推送")
 		return
@@ -2362,9 +3150,16 @@ func proactiveTopicLoop(ctx stdctx.Context, cfg *config.Config, fs *feishu.Clien
 
 // ---- Message handler ----
 
-func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Profile, mem memory.MemoryStore, projectMemory github.ProjectMemoryStore, llmClient *llm.Client, fs *feishu.Client, msg feishu.Message) {
+func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Profile, mem memory.MemoryStore, projectMemory github.ProjectMemoryStore, llmClient *llm.Client, fs *feishu.Client, msg feishu.Message) (processErr error) {
 	trace := latency.NewTrace("chat_reply")
 	defer trace.Log()
+	defer func() {
+		// A failed queue attempt must be eligible for retry. The original
+		// process-local dedup marker is removed only on failure.
+		if processErr != nil {
+			forgetProcessed(msg.MessageID)
+		}
+	}()
 
 	audience := audienceForSender(cfg, prof, msg)
 	initialLabel := senderLabel(cfg, prof, fs, msg.Sender)
@@ -2375,7 +3170,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	// already processed, so the user never gets duplicate replies.
 	if alreadyProcessed(msg.MessageID) {
 		log.Printf("[收到消息] 跳过重复投递: %s", msg.MessageID)
-		return
+		return nil
 	}
 
 	islandID := botIslandTaskID(msg)
@@ -2387,14 +3182,14 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	}
 	if msg.MsgType == "file" {
 		handleDocumentUpload(ctx, cfg, fs, msg, islandID, islandTitle)
-		return
+		return nil
 	}
 	if msg.MsgType == "image" {
 		if islandVisible {
 			publishBotIsland(islandID, island.PhaseTool, islandTitle, "正在理解图片", true)
 		}
 		trace.Span("image_understanding")
-		if desc := understandIncomingImage(ctx, cfg, fs, msg, mem); desc != "" {
+		if desc := understandIncomingImage(ctx, cfg, fs, msg, mem, globalRedisStore); desc != "" {
 			msg.Content = strings.TrimSpace(msg.Content + "\n图片理解：" + desc)
 			log.Printf("[图片理解] %s", desc)
 		}
@@ -2428,7 +3223,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 		if islandVisible {
 			publishBotIsland(islandID, island.PhaseReceived, islandTitle, "", false)
 		}
-		return
+		return nil
 	}
 	if !islandVisible {
 		islandVisible = true
@@ -2457,25 +3252,25 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	switch intent {
 	case IntentGitHub:
 		handleGitHubIntent(ctx, cfg, fs, msg, thinkReactID, llmClient, prof, projectMemory)
-		return
+		return nil
 	case IntentHealth:
 		handleHealthIntent(ctx, cfg, fs, llmClient, mem, msg, thinkReactID)
-		return
+		return nil
 	case IntentMemoryAudit:
 		handleMemoryAuditIntent(ctx, cfg, prof, mem, fs, msg, thinkReactID)
-		return
+		return nil
 	case IntentSearch:
 		handleSearchIntent(ctx, cfg, fs, msg, thinkReactID, llmClient, prof)
-		return
+		return nil
 	case IntentStatus:
 		handleStatusIntent(ctx, cfg, fs, msg, thinkReactID, llmClient, prof)
-		return
+		return nil
 	case IntentMedia:
 		handleMediaIntent(ctx, cfg, mem, fs, msg, thinkReactID, llmClient, prof)
-		return
+		return nil
 	case IntentDocument:
 		handleDocumentIntent(ctx, fs, msg, thinkReactID, llmClient, prof, mem)
-		return
+		return nil
 	case IntentRecall:
 		if err := fs.RecallLastSent(ctx, msg.ChatID); err != nil {
 			log.Printf("[撤回] %v", err)
@@ -2488,7 +3283,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 			}
 		}
 		cleanupReaction(ctx, fs, msg, thinkReactID)
-		return
+		return nil
 	}
 
 	// Read recent messages for context
@@ -2567,7 +3362,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 		publishBotIsland(islandID, island.PhaseError, islandTitle, "模型调用失败", true)
 		islandSettled = true
 		cleanupReaction(ctx, fs, msg, thinkReactID)
-		return
+		return err
 	}
 	trace.Span("generation")
 
@@ -2577,7 +3372,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 		publishBotIsland(islandID, island.PhaseCompleted, islandTitle, "DRY RUN 已完成", true)
 		islandSettled = true
 		cleanupReaction(ctx, fs, msg, thinkReactID)
-		return
+		return nil
 	}
 
 	// Streaming branch already delivered the reply; only send for non-streaming.
@@ -2592,7 +3387,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 				publishBotIsland(islandID, island.PhaseError, islandTitle, "回复发送失败", true)
 				islandSettled = true
 				cleanupReaction(ctx, fs, msg, thinkReactID)
-				return
+				return replyErr
 			}
 			if m != "" {
 				fs.NoteSent(msg.ChatID, m)
@@ -2603,7 +3398,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 				publishBotIsland(islandID, island.PhaseError, islandTitle, "回复发送失败", true)
 				islandSettled = true
 				cleanupReaction(ctx, fs, msg, thinkReactID)
-				return
+				return sendErr
 			}
 		}
 	}
@@ -2616,6 +3411,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	// after the visible reply. Keeping them off the request path lets Feishu
 	// receive its ACK promptly and avoids duplicate event delivery.
 	go runPostReplyTasks(cfg, prof, mem, llmClient, fs, msg, audience, thinkReactID, reply)
+	return nil
 }
 
 func runPostReplyTasks(
@@ -2898,6 +3694,7 @@ func publishBotIsland(id string, phase island.Phase, title, detail string, visib
 
 func handleGitHubIntent(ctx stdctx.Context, cfg *config.Config, fs *feishu.Client, msg feishu.Message, reactID string, llmClient *llm.Client, prof *profile.Profile, projectMemory github.ProjectMemoryStore) {
 	gh := github.NewClient(cfg.GitHubUsername, cfg.GitHubToken)
+	configureGitHubCache(gh, cfg, globalRedisStore)
 	events, err := gh.FetchEvents(ctx)
 	if err != nil {
 		log.Printf("获取 GitHub 事件失败: %v", err)

@@ -1,9 +1,139 @@
 package github
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
+
+type fakeJSONCache struct {
+	values map[string][]byte
+	sets   int
+}
+
+func (f *fakeJSONCache) GetJSON(_ context.Context, key string, target interface{}) (bool, error) {
+	raw, ok := f.values[key]
+	if !ok {
+		return false, nil
+	}
+	return true, json.Unmarshal(raw, target)
+}
+
+func (f *fakeJSONCache) SetJSON(_ context.Context, key string, value interface{}, _ time.Duration) error {
+	if f.values == nil {
+		f.values = make(map[string][]byte)
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	f.values[key] = raw
+	f.sets++
+	return nil
+}
+
+func TestFetchEventsUsesOptionalCache(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.URL.Path != "/users/owner/events" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]Event{{ID: "cached-event", Type: "PushEvent"}})
+	}))
+	defer server.Close()
+
+	cache := &fakeJSONCache{}
+	client := NewClientWithBaseURL("owner", "", server.URL)
+	client.SetCache(cache, time.Minute, time.Hour)
+
+	first, err := client.FetchEvents(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := client.FetchEvents(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests != 1 || len(first) != 1 || len(second) != 1 || cache.sets != 1 {
+		t.Fatalf("cache was not used: requests=%d first=%d second=%d sets=%d", requests, len(first), len(second), cache.sets)
+	}
+}
+
+func TestFetchEventsPaginatesBeyondGitHubDefaultPage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/users/owner/events" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("per_page") != "100" {
+			t.Fatalf("per_page = %q, want 100", r.URL.Query().Get("per_page"))
+		}
+		page := r.URL.Query().Get("page")
+		events := []Event{{ID: "page-" + page + "-1"}}
+		if page == "1" {
+			for i := 0; i < 99; i++ {
+				events = append(events, Event{ID: "page-1-" + string(rune('a'+i%26))})
+			}
+			w.Header().Set("Link", `<http://`+r.Host+`/users/owner/events?page=2&per_page=100>; rel="next"`)
+		}
+		_ = json.NewEncoder(w).Encode(events)
+	}))
+	defer server.Close()
+
+	events, err := NewClientWithBaseURL("owner", "", server.URL).FetchEvents(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 101 {
+		t.Fatalf("fetched %d events, want 101", len(events))
+	}
+}
+
+func TestFetchPrivateCommitsSincePaginates(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/owner/private/commits" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("since") != "2026-08-26T00:00:00Z" || r.URL.Query().Get("per_page") != "100" {
+			t.Fatalf("unexpected query: %s", r.URL.RawQuery)
+		}
+		page := r.URL.Query().Get("page")
+		count := 1
+		if page == "1" {
+			count = 100
+			w.Header().Set("Link", `<http://`+r.Host+`/repos/owner/private/commits?page=2&per_page=100&since=2026-08-26T00%3A00%3A00Z>; rel="next"`)
+		}
+		commits := make([]map[string]interface{}, 0, count)
+		for i := 0; i < count; i++ {
+			commits = append(commits, map[string]interface{}{
+				"sha": "sha-" + page + "-" + string(rune('a'+i%26)),
+				"commit": map[string]interface{}{
+					"message": "commit",
+					"author":  map[string]interface{}{"date": "2026-08-26T01:00:00Z"},
+				},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(commits)
+	}))
+	defer server.Close()
+
+	events, err := NewClientWithBaseURL("owner", "", server.URL).FetchPrivateCommitsSince(
+		context.Background(), "owner/private", time.Date(2026, 8, 26, 0, 0, 0, 0, time.UTC),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 101 {
+		t.Fatalf("fetched %d private commits, want 101", len(events))
+	}
+}
 
 func TestDedupEvents(t *testing.T) {
 	events := []Event{

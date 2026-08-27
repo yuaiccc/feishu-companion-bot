@@ -10,13 +10,22 @@ import (
 type Checker struct {
 	feishuHealthFn func(ctx context.Context) error
 	deepseekFn     func(ctx context.Context) error
+	llmName        string
 	memoryFn       func() int
 }
 
 func NewChecker(feishuFn func(ctx context.Context) error, deepseekFn func(ctx context.Context) error, memoryFn func() int) *Checker {
+	return NewCheckerNamed("DeepSeek", feishuFn, deepseekFn, memoryFn)
+}
+
+func NewCheckerNamed(llmName string, feishuFn func(ctx context.Context) error, llmFn func(ctx context.Context) error, memoryFn func() int) *Checker {
+	if strings.TrimSpace(llmName) == "" {
+		llmName = "LLM"
+	}
 	return &Checker{
 		feishuHealthFn: feishuFn,
-		deepseekFn:     deepseekFn,
+		deepseekFn:     llmFn,
+		llmName:        llmName,
 		memoryFn:       memoryFn,
 	}
 }
@@ -64,14 +73,14 @@ func (c *Checker) checkFeishu(ctx context.Context) CheckItem {
 
 func (c *Checker) checkDeepSeek(ctx context.Context) CheckItem {
 	if c.deepseekFn == nil {
-		return CheckItem{Name: "DeepSeek", Status: "?", Detail: "未配置"}
+		return CheckItem{Name: c.llmName, Status: "?", Detail: "未配置"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := c.deepseekFn(ctx); err != nil {
-		return CheckItem{Name: "DeepSeek", Status: "✗", Detail: err.Error()}
+		return CheckItem{Name: c.llmName, Status: "✗", Detail: err.Error()}
 	}
-	return CheckItem{Name: "DeepSeek", Status: "✓", Detail: "正常"}
+	return CheckItem{Name: c.llmName, Status: "✓", Detail: "正常"}
 }
 
 func (c *Checker) checkMemory() CheckItem {
@@ -98,7 +107,7 @@ func (r Result) BuildCard() map[string]interface{} {
 		"card": map[string]interface{}{
 			"schema": "2.0",
 			"header": map[string]interface{}{
-				"title": map[string]string{"tag": "plain_text", "content": "服务健康检查"},
+				"title":    map[string]string{"tag": "plain_text", "content": "服务健康检查"},
 				"template": template,
 			},
 			"body": map[string]interface{}{

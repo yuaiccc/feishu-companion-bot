@@ -6,9 +6,56 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+func TestClaudeCodeChatUsesLocalCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a POSIX shell")
+	}
+	cli := fakeClaudeCLI(t, `printf '%s\n' 'CLI reply'`)
+	client := NewClaudeCodeClient(cli)
+	reply, err := client.Chat(context.Background(), []Message{{Role: "user", Content: "hello"}})
+	if err != nil {
+		t.Fatalf("Claude Code chat failed: %v", err)
+	}
+	if reply != "CLI reply" {
+		t.Fatalf("reply=%q", reply)
+	}
+}
+
+func TestClaudeCodeChatWithToolsParsesAndValidatesToolCall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a POSIX shell")
+	}
+	cli := fakeClaudeCLI(t, `printf '%s\n' '{"content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"飞书\"}"}}]}'`)
+	client := NewClaudeCodeClient(cli)
+	message, err := client.ChatWithTools(context.Background(), []Message{{Role: "user", Content: "搜索飞书"}}, []ToolDefinition{{
+		Type:     "function",
+		Function: FunctionDefinition{Name: "web_search", Parameters: map[string]interface{}{"type": "object"}},
+	}})
+	if err != nil {
+		t.Fatalf("Claude Code tool call failed: %v", err)
+	}
+	if len(message.ToolCalls) != 1 || message.ToolCalls[0].Function.Name != "web_search" || message.ToolCalls[0].Function.Arguments != `{"query":"飞书"}` {
+		t.Fatalf("unexpected tool call: %#v", message.ToolCalls)
+	}
+}
+
+func fakeClaudeCLI(t *testing.T, command string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	path := filepath.Join(t.TempDir(), "fake-claude")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+command+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 
 func TestChatCompletionsURL(t *testing.T) {
 	tests := map[string]string{

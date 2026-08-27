@@ -34,6 +34,11 @@ func (f *fakeGitHubSender) SendText(context.Context, string, string) (string, er
 	return "om_test", f.err
 }
 
+func (f *fakeGitHubSender) SendCard(context.Context, map[string]interface{}, string) (string, error) {
+	f.calls++
+	return "om_test_card", f.err
+}
+
 type mockMemoryStore struct {
 	items []memory.Memory
 }
@@ -1004,7 +1009,6 @@ func TestDeerFlowHTTPSearch(t *testing.T) {
 		"",
 		"",
 		server.URL,
-		"",
 	)
 
 	results, err := client.Search(context.Background(), "DeepSeek V3")
@@ -1098,6 +1102,217 @@ func TestBuildGitHubActivitySentenceUsesPlainSingleSummary(t *testing.T) {
 	}}, "三哥")
 	if got != "07-28 09:30，三哥这次让群里的近况更容易读懂，不熟悉技术的人也能明白。" {
 		t.Fatalf("unexpected sentence: %q", got)
+	}
+}
+
+func TestNextDigestDelay(t *testing.T) {
+	cst := time.FixedZone("CST", 8*3600)
+	// Build a fixed "now" in CST so the math is deterministic.
+	mkNow := func(y, m, d, hh, mm int) time.Time {
+		return time.Date(y, time.Month(m), d, hh, mm, 0, 0, cst)
+	}
+
+	cases := []struct {
+		name   string
+		now    time.Time
+		target string
+		want   time.Duration
+	}{
+		{"same day, target later", mkNow(2026, 8, 25, 14, 30), "23:00", 8*time.Hour + 30*time.Minute},
+		{"same day, target already passed → tomorrow", mkNow(2026, 8, 25, 23, 30), "23:00", 23*time.Hour + 30*time.Minute},
+		{"target exact same minute → tomorrow (not zero)", mkNow(2026, 8, 25, 23, 0), "23:00", 24 * time.Hour},
+		{"malformed target → 1h fallback", mkNow(2026, 8, 25, 14, 30), "garbage", time.Hour},
+		{"empty target → 1h fallback", mkNow(2026, 8, 25, 14, 30), "", time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := nextDigestDelay(tc.now, tc.target)
+			if got != tc.want {
+				t.Fatalf("nextDigestDelay(%s, %q) = %s, want %s", tc.now.Format(time.RFC3339), tc.target, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDigestDueNow(t *testing.T) {
+	cst := time.FixedZone("CST", 8*3600)
+	if digestDueNow(time.Date(2026, 8, 25, 22, 59, 0, 0, cst), "23:00") {
+		t.Fatal("digest should not be due before the scheduled time")
+	}
+	if !digestDueNow(time.Date(2026, 8, 25, 23, 1, 0, 0, cst), "23:00") {
+		t.Fatal("digest should be due after the scheduled time")
+	}
+	if digestDueNow(time.Date(2026, 8, 25, 23, 1, 0, 0, cst), "") {
+		t.Fatal("malformed digest time must not trigger a catch-up run")
+	}
+}
+
+func TestFeishuMessageJobID(t *testing.T) {
+	msg := feishu.Message{MessageID: "om_123"}
+	if got := feishuMessageJobID(msg); got != "feishu-message:om_123" {
+		t.Fatalf("message job id = %q", got)
+	}
+	anonymous := feishu.Message{ChatID: "oc_1", Sender: "ou_1", Time: "2026-08-27T13:00:00Z", MsgType: "text", Content: "hello"}
+	if got, want := feishuMessageJobID(anonymous), feishuMessageJobID(anonymous); got != want || !strings.HasPrefix(got, "feishu-message:anon:") {
+		t.Fatalf("anonymous message job id = %q, want stable anon id", got)
+	}
+}
+
+func TestBuildDailyDigestTable(t *testing.T) {
+	activities := []github.Activity{
+		{Type: "PushEvent", Repo: "owner/alpha", CreatedAt: "08-25 09:15", ProjectSummary: "**fix** 内存泄漏", Text: "向 owner/alpha 推送了 1 个提交：fix memory leak"},
+		{Type: "WatchEvent", Repo: "owner/beta", CreatedAt: "08-25 10:30", Text: "starred owner/beta"},
+		{Type: "PushEvent", Repo: "owner/gamma", CreatedAt: "08-25 11:00"}, // no ProjectSummary, no Text
+	}
+
+	table := buildDailyDigestTable(activities)
+	if got, want := table["tag"], "table"; got != want {
+		t.Fatalf("tag = %v, want %s", got, want)
+	}
+
+	cols, ok := table["columns"].([]interface{})
+	if !ok {
+		t.Fatalf("columns is not a slice: %T", table["columns"])
+	}
+	if len(cols) != 3 {
+		t.Fatalf("expected 3 columns, got %d", len(cols))
+	}
+	col0 := cols[0].(map[string]interface{})
+	if col0["name"] != "time" || col0["display_name"] != "时间" {
+		t.Fatalf("column 0 mismatch: %#v", col0)
+	}
+	col1 := cols[1].(map[string]interface{})
+	if col1["name"] != "repo" || col1["display_name"] != "仓库" {
+		t.Fatalf("column 1 mismatch: %#v", col1)
+	}
+	col2 := cols[2].(map[string]interface{})
+	if col2["name"] != "summary" {
+		t.Fatalf("column 2 mismatch: %#v", col2)
+	}
+
+	rows, ok := table["rows"].([]map[string]interface{})
+	if !ok {
+		t.Fatalf("rows is not the expected shape: %T", table["rows"])
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(rows))
+	}
+	// Feishu table rows are FLAT {column_name: string_value} maps — not the
+	// {type, content} cell wrapper used elsewhere in Feishu cards.
+	if got := rows[0]["time"]; got != "09:15" {
+		t.Fatalf("row 0 time = %v, want 09:15", got)
+	}
+	if got := rows[0]["summary"]; got != "**fix** 内存泄漏" {
+		t.Fatalf("row 0 summary = %v, want ProjectSummary", got)
+	}
+	if got := rows[1]["summary"]; got != "starred owner/beta" {
+		t.Fatalf("row 1 summary should fall back to Text, got %v", got)
+	}
+	if got := rows[2]["summary"]; got != "—" {
+		t.Fatalf("row 2 summary should be em-dash placeholder, got %v", got)
+	}
+}
+
+func TestBuildDailyDigestTableEmpty(t *testing.T) {
+	table := buildDailyDigestTable(nil)
+	rows, ok := table["rows"].([]map[string]interface{})
+	if !ok {
+		t.Fatalf("rows type = %T, want []map[string]interface{}", table["rows"])
+	}
+	if len(rows) != 0 {
+		t.Fatalf("expected 0 rows for empty input, got %d", len(rows))
+	}
+}
+
+func TestBuildHourlyDistributionChart(t *testing.T) {
+	// 2 events at hour 9, 1 at 23, 0 elsewhere
+	activities := []github.Activity{
+		{Repo: "owner/one", CreatedAt: "08-25 09:15"},
+		{Repo: "owner/two", CreatedAt: "08-25 09:30"},
+		{Repo: "owner/three", CreatedAt: "08-25 23:00"},
+		// malformed CreatedAt → skipped silently
+		{Repo: "owner/bad", CreatedAt: "no-time-here"},
+	}
+	chart := buildHourlyDistributionChart(activities)
+	if got, want := chart["tag"], "chart"; got != want {
+		t.Fatalf("tag = %v, want %s", got, want)
+	}
+	spec, ok := chart["chart_spec"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("chart_spec missing or wrong type: %T", chart["chart_spec"])
+	}
+	if spec["type"] != "bar" {
+		t.Fatalf("chart_spec.type = %v, want bar", spec["type"])
+	}
+	if spec["xField"] != "hour" || spec["yField"] != "count" {
+		t.Fatalf("axis fields wrong: xField=%v yField=%v", spec["xField"], spec["yField"])
+	}
+	data, ok := spec["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("chart_spec.data missing or wrong type")
+	}
+	values, ok := data["values"].([]map[string]interface{})
+	if !ok {
+		t.Fatalf("chart_spec.data.values wrong type: %T", data["values"])
+	}
+	if len(values) != 24 {
+		t.Fatalf("expected 24 hour buckets, got %d", len(values))
+	}
+	if values[0]["hour"] != "00" || values[0]["count"] != 0 {
+		t.Fatalf("hour 00 wrong: %v", values[0])
+	}
+	if values[9]["hour"] != "09" || values[9]["count"] != 2 {
+		t.Fatalf("hour 09 should be 2: %v", values[9])
+	}
+	if values[23]["hour"] != "23" || values[23]["count"] != 1 {
+		t.Fatalf("hour 23 should be 1: %v", values[23])
+	}
+}
+
+func TestHourFromMDHM(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int
+	}{
+		{"08-25 09:15", 9},
+		{"12-31 23:59", 23},
+		{"01-01 00:00", 0},
+		{"2026-08-25T14:30:00Z", 14},
+		{"no-time-here", -1},
+		{"", -1},
+		{"08-25", -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			if got := hourFromMDHM(tc.in); got != tc.want {
+				t.Fatalf("hourFromMDHM(%q) = %d, want %d", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEventInWindow(t *testing.T) {
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-24 * time.Hour)
+
+	cases := []struct {
+		name      string
+		createdAt string
+		want      bool
+	}{
+		{"inside window (recent)", "2026-08-25T10:00:00Z", true},
+		{"at cutoff", "2026-08-24T12:00:00Z", true},
+		{"outside window (old)", "2026-08-23T10:00:00Z", false},
+		{"empty → conservatively in window", "", true},
+		{"malformed → conservatively in window", "not-a-date", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := eventInWindow(github.Event{CreatedAt: tc.createdAt}, cutoff)
+			if got != tc.want {
+				t.Fatalf("eventInWindow(%q) = %v, want %v", tc.createdAt, got, tc.want)
+			}
+		})
 	}
 }
 

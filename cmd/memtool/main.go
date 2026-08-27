@@ -73,7 +73,12 @@ func main() {
 }
 
 func runQualityAudit(cfg *config.Config, store memory.MemoryStore, apply bool, threshold float64) {
-	client := llm.NewClientWithProtocol(cfg.DeepSeekAPIKey, cfg.DeepSeekBaseURL, cfg.DeepSeekModel, cfg.LLMProtocol)
+	var client *llm.Client
+	if cfg.LLMBackend == "claude_code" {
+		client = llm.NewClaudeCodeClient(cfg.ClaudeCodeCLI)
+	} else {
+		client = llm.NewClientWithProtocol(cfg.DeepSeekAPIKey, cfg.DeepSeekBaseURL, cfg.DeepSeekModel, cfg.LLMProtocol)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	report, err := memoryquality.New(client).Audit(ctx, store.All())

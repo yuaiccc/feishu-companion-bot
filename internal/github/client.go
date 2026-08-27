@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	urlpkg "net/url"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"feishu-companion-bot/internal/redisstore"
 )
 
 type Client struct {
@@ -20,6 +23,24 @@ type Client struct {
 	httpCli   *http.Client
 	repoMu    sync.RWMutex
 	repoCache map[string]repositoryCacheEntry
+	cache     redisstore.JSONCache
+	cacheTTL  time.Duration
+	repoTTL   time.Duration
+}
+
+// SetCache enables the optional Redis-backed cache. A nil cache leaves the
+// client on its original network-only path, which keeps tests and degraded
+// deployments working when Redis is unavailable.
+func (c *Client) SetCache(cache redisstore.JSONCache, eventTTL, repoTTL time.Duration) {
+	c.cache = cache
+	if eventTTL <= 0 {
+		eventTTL = 5 * time.Minute
+	}
+	if repoTTL <= 0 {
+		repoTTL = 12 * time.Hour
+	}
+	c.cacheTTL = eventTTL
+	c.repoTTL = repoTTL
 }
 
 func NewClient(username, token string) *Client {
@@ -74,14 +95,53 @@ type repositoryCacheEntry struct {
 
 // FetchEvents fetches public events for the authenticated user.
 func (c *Client) FetchEvents(ctx context.Context) ([]Event, error) {
+	cacheKey := fmt.Sprintf("github:cache:events:%s", c.username)
+	if c.cache != nil {
+		var cached []Event
+		if hit, err := c.cache.GetJSON(ctx, cacheKey, &cached); err == nil && hit {
+			return cached, nil
+		}
+	}
 	url := fmt.Sprintf("%s/users/%s/events", c.apiBase, c.username)
-	return c.fetchEvents(ctx, url)
+	events, err := c.fetchPaginatedEvents(ctx, url)
+	if err == nil && c.cache != nil {
+		_ = c.cache.SetJSON(ctx, cacheKey, events, c.cacheTTL)
+	}
+	return events, err
 }
 
-func (c *Client) fetchEvents(ctx context.Context, url string) ([]Event, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+const githubEventsPageSize = 100
+
+// fetchPaginatedEvents fetches every page exposed by GitHub's events API.
+// GitHub defaults this endpoint to 30 items, which silently truncates a busy
+// day unless per_page and pagination are handled explicitly.
+func (c *Client) fetchPaginatedEvents(ctx context.Context, rawURL string) ([]Event, error) {
+	nextURL := withPageSize(rawURL, githubEventsPageSize)
+	var all []Event
+	for page := 1; page <= 100 && nextURL != ""; page++ {
+		events, linkHeader, err := c.fetchEventsPage(ctx, nextURL)
+		if err != nil {
+			if len(all) > 0 && isPaginationLimitError(err) {
+				return all, nil
+			}
+			return nil, err
+		}
+		all = append(all, events...)
+
+		// GitHub normally supplies a Link header. The length fallback keeps
+		// this client compatible with GitHub-compatible APIs that omit it.
+		nextURL = nextLink(linkHeader)
+		if nextURL == "" && len(events) == githubEventsPageSize {
+			nextURL = withPage(rawURL, page+1, githubEventsPageSize)
+		}
+	}
+	return all, nil
+}
+
+func (c *Client) fetchEventsPage(ctx context.Context, requestURL string) ([]Event, string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", requestURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	if c.token != "" {
@@ -91,48 +151,122 @@ func (c *Client) fetchEvents(ctx context.Context, url string) ([]Event, error) {
 
 	resp, err := c.httpCli.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		data, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("github api %d: %s", resp.StatusCode, string(data))
+		return nil, "", fmt.Errorf("github api %d: %s", resp.StatusCode, string(data))
 	}
 
 	var events []Event
 	if err := json.NewDecoder(resp.Body).Decode(&events); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return events, nil
+	return events, resp.Header.Get("Link"), nil
+}
+
+func withPageSize(rawURL string, pageSize int) string {
+	return withPage(rawURL, 1, pageSize)
+}
+
+func withPage(rawURL string, page, pageSize int) string {
+	parsed, err := urlpkg.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	query := parsed.Query()
+	query.Set("page", fmt.Sprintf("%d", page))
+	query.Set("per_page", fmt.Sprintf("%d", pageSize))
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+func nextLink(linkHeader string) string {
+	for _, link := range strings.Split(linkHeader, ",") {
+		parts := strings.SplitN(strings.TrimSpace(link), ";", 2)
+		if len(parts) != 2 || !strings.Contains(parts[1], `rel="next"`) {
+			continue
+		}
+		return strings.Trim(strings.TrimSpace(parts[0]), "<>")
+	}
+	return ""
 }
 
 // FetchPrivateCommits fetches recent commits from a private repo.
 func (c *Client) FetchPrivateCommits(ctx context.Context, repo string) ([]Event, error) {
-	url := fmt.Sprintf("%s/repos/%s/commits", c.apiBase, repo)
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return nil, err
+	cacheKey := fmt.Sprintf("github:cache:commits:%s:%s:recent", c.username, repo)
+	if c.cache != nil {
+		var cached []Event
+		if hit, err := c.cache.GetJSON(ctx, cacheKey, &cached); err == nil && hit {
+			return cached, nil
+		}
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	events, err := c.fetchPrivateCommits(ctx, repo, nil, false)
+	if err == nil && c.cache != nil {
+		_ = c.cache.SetJSON(ctx, cacheKey, events, c.cacheTTL)
 	}
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	return events, err
+}
 
-	resp, err := c.httpCli.Do(req)
-	if err != nil {
-		return nil, err
+// FetchPrivateCommitsSince fetches private-repository commits after since,
+// following all pages so the daily digest is not limited by GitHub's default
+// 30-item response size.
+func (c *Client) FetchPrivateCommitsSince(ctx context.Context, repo string, since time.Time) ([]Event, error) {
+	bucket := since.UTC().Truncate(5 * time.Minute).Format("20060102T150405Z")
+	cacheKey := fmt.Sprintf("github:cache:commits:%s:%s:%s", c.username, repo, bucket)
+	if c.cache != nil {
+		var cached []Event
+		if hit, err := c.cache.GetJSON(ctx, cacheKey, &cached); err == nil && hit {
+			return cached, nil
+		}
 	}
-	defer func() { _ = resp.Body.Close() }()
+	events, err := c.fetchPrivateCommits(ctx, repo, &since, true)
+	if err == nil && c.cache != nil {
+		_ = c.cache.SetJSON(ctx, cacheKey, events, c.cacheTTL)
+	}
+	return events, err
+}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github api %d", resp.StatusCode)
+func (c *Client) fetchPrivateCommits(ctx context.Context, repo string, since *time.Time, paginate bool) ([]Event, error) {
+	requestURL := fmt.Sprintf("%s/repos/%s/commits", c.apiBase, repo)
+	if since != nil {
+		parsed, err := urlpkg.Parse(requestURL)
+		if err != nil {
+			return nil, err
+		}
+		query := parsed.Query()
+		query.Set("since", since.UTC().Format(time.RFC3339))
+		parsed.RawQuery = query.Encode()
+		requestURL = parsed.String()
 	}
 
+	pageSize := githubEventsPageSize
+	if paginate {
+		requestURL = withPageSize(requestURL, pageSize)
+	}
 	var commits []map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&commits); err != nil {
-		return nil, err
+	for page := 1; ; page++ {
+		pageCommits, linkHeader, err := c.fetchPrivateCommitsPage(ctx, requestURL)
+		if err != nil {
+			if len(commits) > 0 && isPaginationLimitError(err) {
+				break
+			}
+			return nil, err
+		}
+		commits = append(commits, pageCommits...)
+		if !paginate {
+			break
+		}
+		nextURL := nextLink(linkHeader)
+		if nextURL == "" && len(pageCommits) == pageSize {
+			nextURL = withPage(requestURL, page+1, pageSize)
+		}
+		if nextURL == "" || page >= 100 {
+			break
+		}
+		requestURL = nextURL
 	}
 
 	var events []Event
@@ -168,6 +302,35 @@ func (c *Client) FetchPrivateCommits(ctx context.Context, repo string) ([]Event,
 	return events, nil
 }
 
+func isPaginationLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return strings.Contains(message, "github api 422:") &&
+		strings.Contains(message, "pagination is limited for this resource")
+}
+
+func (c *Client) fetchPrivateCommitsPage(ctx context.Context, requestURL string) ([]map[string]interface{}, string, error) {
+	req, err := c.newRequest(ctx, http.MethodGet, requestURL)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := c.httpCli.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("github api %d", resp.StatusCode)
+	}
+	var commits []map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&commits); err != nil {
+		return nil, "", err
+	}
+	return commits, resp.Header.Get("Link"), nil
+}
+
 var repoNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
 // FetchRepositoryContext reads bounded public/private repository metadata and
@@ -183,6 +346,20 @@ func (c *Client) FetchRepositoryContext(ctx context.Context, repo string) (Repos
 	c.repoMu.RUnlock()
 	if ok && time.Now().Before(cached.expiresAt) {
 		return cached.context, nil
+	}
+	repoTTL := c.repoTTL
+	if repoTTL <= 0 {
+		repoTTL = 12 * time.Hour
+	}
+	cacheKey := fmt.Sprintf("github:cache:repo:%s:%s", c.username, repo)
+	if c.cache != nil {
+		var cachedContext RepositoryContext
+		if hit, err := c.cache.GetJSON(ctx, cacheKey, &cachedContext); err == nil && hit {
+			c.repoMu.Lock()
+			c.repoCache[repo] = repositoryCacheEntry{context: cachedContext, expiresAt: time.Now().Add(repoTTL)}
+			c.repoMu.Unlock()
+			return cachedContext, nil
+		}
 	}
 
 	var metadata struct {
@@ -208,8 +385,11 @@ func (c *Client) FetchRepositoryContext(ctx context.Context, repo string) (Repos
 		result.ReadmeExcerpt = readme
 	}
 	c.repoMu.Lock()
-	c.repoCache[repo] = repositoryCacheEntry{context: result, expiresAt: time.Now().Add(12 * time.Hour)}
+	c.repoCache[repo] = repositoryCacheEntry{context: result, expiresAt: time.Now().Add(repoTTL)}
 	c.repoMu.Unlock()
+	if c.cache != nil {
+		_ = c.cache.SetJSON(ctx, cacheKey, result, repoTTL)
+	}
 	return result, nil
 }
 
