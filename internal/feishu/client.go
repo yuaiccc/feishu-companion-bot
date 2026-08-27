@@ -118,6 +118,8 @@ type Client struct {
 	// receive_id), so the bot can recall its own wrong reply.
 	lastSent        map[string]string
 	lastSentMu      sync.Mutex
+	chatNames       map[string]string
+	chatNamesMu     sync.RWMutex
 	ocrMu           sync.Mutex
 	ocrBlockedUntil time.Time
 }
@@ -129,6 +131,7 @@ func NewClient(appID, appSecret, botOpenID string) *Client {
 		botOpenID: botOpenID,
 		httpCli:   &http.Client{Timeout: 30 * time.Second},
 		lastSent:  make(map[string]string),
+		chatNames: make(map[string]string),
 	}
 }
 
@@ -219,6 +222,40 @@ func (c *Client) GetBotInfo(ctx context.Context) (BotInfo, error) {
 		return result.Bot, nil
 	}
 	return BotInfo{}, fmt.Errorf("bot info api 99991663: token still invalid after retry")
+}
+
+// GetChatName returns and caches the display name of a chat. Feishu does not
+// include the chat name in message events, so the chat info endpoint is the
+// source of truth for user-visible labels such as the macOS island.
+func (c *Client) GetChatName(ctx context.Context, chatID string) (string, error) {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return "", fmt.Errorf("chat id is empty")
+	}
+	c.chatNamesMu.RLock()
+	name := c.chatNames[chatID]
+	c.chatNamesMu.RUnlock()
+	if name != "" {
+		return name, nil
+	}
+	data, err := c.do(ctx, http.MethodGet, "/im/v1/chats/"+url.PathEscape(chatID), nil)
+	if err != nil {
+		return "", err
+	}
+	var info struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(data, &info); err != nil {
+		return "", fmt.Errorf("decode chat info: %w", err)
+	}
+	name = strings.TrimSpace(info.Name)
+	if name == "" {
+		return "", fmt.Errorf("chat info returned an empty name")
+	}
+	c.chatNamesMu.Lock()
+	c.chatNames[chatID] = name
+	c.chatNamesMu.Unlock()
+	return name, nil
 }
 
 func (c *Client) refreshToken(ctx context.Context) error {

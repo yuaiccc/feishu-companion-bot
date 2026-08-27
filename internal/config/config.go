@@ -16,6 +16,7 @@ type Config struct {
 	FeishuAppID        string
 	FeishuAppSecret    string
 	FeishuChatID       string
+	FeishuChatName     string
 	FeishuBotOpenID    string
 	FeishuBotName      string
 	FeishuOwnerOpenID  string
@@ -191,6 +192,7 @@ func Load() *Config {
 		FeishuAppID:        getEnv("FEISHU_APP_ID", ""),
 		FeishuAppSecret:    getEnv("FEISHU_APP_SECRET", ""),
 		FeishuChatID:       getEnv("FEISHU_CHAT_ID", ""),
+		FeishuChatName:     getEnv("FEISHU_CHAT_NAME", ""),
 		FeishuBotOpenID:    getEnv("FEISHU_BOT_OPEN_ID", ""),
 		FeishuBotName:      getEnv("FEISHU_BOT_NAME", ""),
 		FeishuOwnerOpenID:  getEnv("FEISHU_OWNER_OPEN_ID", ""),

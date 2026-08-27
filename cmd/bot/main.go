@@ -2117,6 +2117,7 @@ func runBotMode() {
 	fsClient.SetOwnerOpenID(cfg.FeishuOwnerOpenID)
 	fsClient.SetTargetOpenID(cfg.FeishuTargetOpenID)
 	loadFeishuBotName(cfg, fsClient)
+	loadFeishuChatName(cfg, fsClient)
 	redisFeatures := openRedisFeatures(cfg)
 	globalRedisStore = redisFeatures
 	defer func() {
@@ -3175,7 +3176,7 @@ func onMessageReceived(ctx stdctx.Context, cfg *config.Config, prof *profile.Pro
 	}
 
 	islandID := botIslandTaskID(msg)
-	islandTitle := botIslandTitle(msg, botIslandName(cfg))
+	islandTitle := botIslandTitle(msg, botIslandName(cfg), resolveChatDisplayName(ctx, cfg, fs, msg))
 	islandVisible := msg.ChatType != "group" || msg.IsMentioned
 	islandSettled := false
 	if islandVisible {
@@ -3648,10 +3649,13 @@ func botIslandTaskID(msg feishu.Message) string {
 	return fmt.Sprintf("message-%d", time.Now().UnixNano())
 }
 
-func botIslandTitle(msg feishu.Message, botName string) string {
-	chatKind := "飞书私聊"
-	if msg.ChatType == "group" {
-		chatKind = "飞书群聊"
+func botIslandTitle(msg feishu.Message, botName, chatName string) string {
+	chatKind := strings.TrimSpace(chatName)
+	if chatKind == "" {
+		chatKind = "飞书私聊"
+		if msg.ChatType == "group" {
+			chatKind = "飞书群聊"
+		}
 	}
 	botName = strings.TrimSpace(botName)
 	if botName == "" {
@@ -3683,6 +3687,44 @@ func loadFeishuBotName(cfg *config.Config, fs *feishu.Client) {
 		cfg.FeishuBotOpenID = info.OpenID
 	}
 	log.Printf("[飞书身份] 机器人名称=%s", info.AppName)
+}
+
+func loadFeishuChatName(cfg *config.Config, fs *feishu.Client) {
+	if cfg == nil || fs == nil || strings.TrimSpace(cfg.FeishuChatID) == "" {
+		return
+	}
+	ctx, cancel := stdctx.WithTimeout(stdctx.Background(), 10*time.Second)
+	defer cancel()
+	name, err := fs.GetChatName(ctx, cfg.FeishuChatID)
+	if err != nil {
+		log.Printf("[飞书身份] 获取配置群名称失败，使用配置回退: %v", err)
+		return
+	}
+	cfg.FeishuChatName = name
+	log.Printf("[飞书身份] 配置群名称=%s", name)
+}
+
+func resolveChatDisplayName(ctx stdctx.Context, cfg *config.Config, fs *feishu.Client, msg feishu.Message) string {
+	if msg.ChatType != "group" {
+		return "飞书私聊"
+	}
+	if cfg != nil && msg.ChatID == cfg.FeishuChatID && strings.TrimSpace(cfg.FeishuChatName) != "" {
+		return strings.TrimSpace(cfg.FeishuChatName)
+	}
+	if fs == nil || strings.TrimSpace(msg.ChatID) == "" {
+		return "飞书群聊"
+	}
+	lookupCtx, cancel := stdctx.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	name, err := fs.GetChatName(lookupCtx, msg.ChatID)
+	if err != nil {
+		log.Printf("[飞书身份] 获取群名称失败 chat_id=%s: %v", msg.ChatID, err)
+		return "飞书群聊"
+	}
+	if cfg != nil && msg.ChatID == cfg.FeishuChatID {
+		cfg.FeishuChatName = name
+	}
+	return name
 }
 
 func botIslandToolDetail(intent Intent) string {

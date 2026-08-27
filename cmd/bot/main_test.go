@@ -104,8 +104,8 @@ func TestBotIslandMetadataExcludesMessageContent(t *testing.T) {
 	if got := botIslandTaskID(msg); got != "om_test" {
 		t.Fatalf("botIslandTaskID() = %q, want message id", got)
 	}
-	title := botIslandTitle(msg, "小许")
-	if title != "小许 · 飞书群聊" {
+	title := botIslandTitle(msg, "rimi", "和舒舒的🏠")
+	if title != "rimi · 和舒舒的🏠" {
 		t.Fatalf("botIslandTitle() = %q", title)
 	}
 	if strings.Contains(title, msg.Content) {
